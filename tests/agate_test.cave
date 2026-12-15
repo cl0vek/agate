@@ -1,0 +1,1870 @@
+// Tests for Agate. Run from the package directory:
+//
+//     cave test tests/agate_test.cave --dep agate=src
+//
+// The base64, base32 and base16 vectors are those of RFC 4648 section 10
+// ("Test Vectors"). The varint byte strings are worked out by hand from the
+// LEB128 definition (7 bits per byte, low group first) and match the examples
+// in the DWARF and Protocol Buffers documentation (300 is AC 02).
+
+use std::Option
+use std::Result
+use agate::Base64
+use agate::Base32
+use agate::PercentSet
+use agate::DecodeError
+use agate::VarintError
+use agate::Varint
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Bytes from hex text; the tests of `hex_decode` itself do not use this.
+fn hx(text: &str) -> bytes {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::hex_decode(&src, &mut out) {
+        Ok(n) => { }
+        Err(e) => { let x = proc::exit_now(90) }
+    }
+    return out
+}
+
+fn fill(n: i32, seed: i32) -> bytes {
+    var b: bytes = seq_new()
+    var x = seed
+    for i in 0..n {
+        x = (x * 31 + 7) % 251
+        push(b, x as u8)
+    }
+    return b
+}
+
+fn all_bytes() -> bytes {
+    var b: bytes = seq_new()
+    for i in 0..256 {
+        push(b, i as u8)
+    }
+    return b
+}
+
+fn kind(e: DecodeError) -> i32 {
+    match e {
+        InvalidByte(at) => { return 1 }
+        InvalidLength(at) => { return 2 }
+        InvalidPadding(at) => { return 3 }
+        NonCanonical(at) => { return 4 }
+        TrailingData(at) => { return 5 }
+        InvalidEscape(at) => { return 6 }
+    }
+}
+
+// Whether `r` is the error `want`, with the same offset. Prints what it got
+// otherwise.
+fn fails(r: Result<i32, DecodeError>, want: DecodeError) -> bool {
+    match r {
+        Ok(n) => {
+            print("expected an error, decoded bytes:")
+            print(n)
+            return false
+        }
+        Err(e) => {
+            if kind(e) == kind(want) && agate::decode_error_offset(e) == agate::decode_error_offset(want) {
+                return true
+            }
+            var msg: bytes = seq_new()
+            std::append_str(&mut msg, "got: ")
+            agate::append_decode_error(&mut msg, e)
+            std::append_str(&mut msg, "; wanted: ")
+            agate::append_decode_error(&mut msg, want)
+            print(&msg)
+            return false
+        }
+    }
+}
+
+fn b64_variant(i: i32) -> Base64 {
+    if i == 0 { return Base64::Standard }
+    if i == 1 { return Base64::StandardNoPad }
+    if i == 2 { return Base64::UrlSafe }
+    return Base64::UrlSafeNoPad
+}
+
+fn b32_variant(i: i32) -> Base32 {
+    if i == 0 { return Base32::Standard }
+    if i == 1 { return Base32::StandardNoPad }
+    if i == 2 { return Base32::Hex }
+    return Base32::HexNoPad
+}
+
+// base64_encode(text) == want
+fn e64(variant: Base64, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    agate::base64_encode(variant, &src, &mut out)
+    if !std::bytes_eq_str(&out, want) {
+        print(&out)
+        return false
+    }
+    return true
+}
+
+// base64_decode(text) is Ok, yields `want`, and reports its length.
+fn d64(variant: Base64, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::base64_decode(variant, &src, &mut out) {
+        Ok(n) => { return n == len(out) && std::bytes_eq_str(&out, want) }
+        Err(e) => { return fails(Result::Err(e), DecodeError::InvalidByte(-1)) }
+    }
+}
+
+// base64_decode(text) fails with `want` and leaves `out` alone.
+fn x64(variant: Base64, text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::base64_decode(variant, &src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+// base64_decode_lenient(text) is Ok and yields `want`.
+fn l64(variant: Base64, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::base64_decode_lenient(variant, &src, &mut out) {
+        Ok(n) => { return n == len(out) && std::bytes_eq_str(&out, want) }
+        Err(e) => { return fails(Result::Err(e), DecodeError::InvalidByte(-1)) }
+    }
+}
+
+fn xl64(variant: Base64, text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::base64_decode_lenient(variant, &src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+fn e32(variant: Base32, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    agate::base32_encode(variant, &src, &mut out)
+    if !std::bytes_eq_str(&out, want) {
+        print(&out)
+        return false
+    }
+    return true
+}
+
+fn d32(variant: Base32, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::base32_decode(variant, &src, &mut out) {
+        Ok(n) => { return n == len(out) && std::bytes_eq_str(&out, want) }
+        Err(e) => { return fails(Result::Err(e), DecodeError::InvalidByte(-1)) }
+    }
+}
+
+fn x32(variant: Base32, text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::base32_decode(variant, &src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+fn l32(variant: Base32, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::base32_decode_lenient(variant, &src, &mut out) {
+        Ok(n) => { return n == len(out) && std::bytes_eq_str(&out, want) }
+        Err(e) => { return fails(Result::Err(e), DecodeError::InvalidByte(-1)) }
+    }
+}
+
+fn xl32(variant: Base32, text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::base32_decode_lenient(variant, &src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+fn xhex(text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::hex_decode(&src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+fn pe(set: PercentSet, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    agate::percent_encode(set, &src, &mut out)
+    if !std::bytes_eq_str(&out, want) {
+        print(&out)
+        return false
+    }
+    return true
+}
+
+fn pd(set: PercentSet, text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match agate::percent_decode(set, &src, &mut out) {
+        Ok(n) => { return n == len(out) && std::bytes_eq_str(&out, want) }
+        Err(e) => { return fails(Result::Err(e), DecodeError::InvalidByte(-1)) }
+    }
+}
+
+fn xpd(set: PercentSet, text: &str, want: DecodeError) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "keep")
+    let r = agate::percent_decode(set, &src, &mut out)
+    return fails(r, want) && std::bytes_eq_str(&out, "keep")
+}
+
+// append_uvarint(value) writes exactly the bytes `hex`, and they read back.
+fn uv(value: i64, hex: &str) -> bool {
+    let want = hx(hex)
+    var out: bytes = seq_new()
+    agate::append_uvarint(&mut out, value)
+    if !std::bytes_eq(&out, &want) {
+        return false
+    }
+    match agate::read_uvarint(&out, 0) {
+        Ok(v) => { return v.value == value && v.len == len(out) }
+        Err(e) => { return false }
+    }
+}
+
+fn sv(value: i64, hex: &str) -> bool {
+    let want = hx(hex)
+    var out: bytes = seq_new()
+    agate::append_svarint(&mut out, value)
+    if !std::bytes_eq(&out, &want) {
+        return false
+    }
+    match agate::read_svarint(&out, 0) {
+        Ok(v) => { return v.value == value && v.len == len(out) }
+        Err(e) => { return false }
+    }
+}
+
+fn varint_kind(e: VarintError) -> i32 {
+    match e {
+        Truncated => { return 1 }
+        Overlong => { return 2 }
+        Overflow => { return 3 }
+    }
+}
+
+// 0 for Ok, else the error's kind: 1 Truncated, 2 Overlong, 3 Overflow.
+fn uv_status(hex: &str, at: i32) -> i32 {
+    let src = hx(hex)
+    match agate::read_uvarint(&src, at) {
+        Ok(v) => { return 0 }
+        Err(e) => { return varint_kind(e) }
+    }
+}
+
+fn sv_status(hex: &str, at: i32) -> i32 {
+    let src = hx(hex)
+    match agate::read_svarint(&src, at) {
+        Ok(v) => { return 0 }
+        Err(e) => { return varint_kind(e) }
+    }
+}
+
+fn i64_min() -> i64 {
+    let max: i64 = 9223372036854775807
+    return -max - 1
+}
+
+// ---------------------------------------------------------------------------
+// Base64: encoding
+// ---------------------------------------------------------------------------
+
+// RFC 4648 section 10.
+fn test_base64_rfc4648_vectors_encode() -> bool {
+    return e64(Base64::Standard, "", "") &&
+        e64(Base64::Standard, "f", "Zg==") &&
+        e64(Base64::Standard, "fo", "Zm8=") &&
+        e64(Base64::Standard, "foo", "Zm9v") &&
+        e64(Base64::Standard, "foob", "Zm9vYg==") &&
+        e64(Base64::Standard, "fooba", "Zm9vYmE=") &&
+        e64(Base64::Standard, "foobar", "Zm9vYmFy")
+}
+
+// RFC 4648 section 10.
+fn test_base64_rfc4648_vectors_decode() -> bool {
+    return d64(Base64::Standard, "", "") &&
+        d64(Base64::Standard, "Zg==", "f") &&
+        d64(Base64::Standard, "Zm8=", "fo") &&
+        d64(Base64::Standard, "Zm9v", "foo") &&
+        d64(Base64::Standard, "Zm9vYg==", "foob") &&
+        d64(Base64::Standard, "Zm9vYmE=", "fooba") &&
+        d64(Base64::Standard, "Zm9vYmFy", "foobar")
+}
+
+// The same vectors with the padding removed (RFC 4648 section 3.2).
+fn test_base64_no_pad_vectors() -> bool {
+    return e64(Base64::StandardNoPad, "", "") &&
+        e64(Base64::StandardNoPad, "f", "Zg") &&
+        e64(Base64::StandardNoPad, "fo", "Zm8") &&
+        e64(Base64::StandardNoPad, "foo", "Zm9v") &&
+        e64(Base64::StandardNoPad, "foob", "Zm9vYg") &&
+        e64(Base64::UrlSafeNoPad, "fooba", "Zm9vYmE") &&
+        d64(Base64::StandardNoPad, "Zg", "f") &&
+        d64(Base64::StandardNoPad, "Zm8", "fo") &&
+        d64(Base64::StandardNoPad, "Zm9v", "foo") &&
+        d64(Base64::UrlSafeNoPad, "Zm9vYg", "foob") &&
+        d64(Base64::UrlSafeNoPad, "Zm9vYmE", "fooba")
+}
+
+fn test_base64_url_safe_alphabet_differs_in_62_and_63() -> bool {
+    let src = hx("fbff")
+    var std_out: bytes = seq_new()
+    var url_out: bytes = seq_new()
+    var url_nopad: bytes = seq_new()
+    agate::base64_encode(Base64::Standard, &src, &mut std_out)
+    agate::base64_encode(Base64::UrlSafe, &src, &mut url_out)
+    agate::base64_encode(Base64::UrlSafeNoPad, &src, &mut url_nopad)
+    return std::bytes_eq_str(&std_out, "+/8=") && std::bytes_eq_str(&url_out, "-_8=") &&
+        std::bytes_eq_str(&url_nopad, "-_8")
+}
+
+fn test_base64_zero_and_ff_bytes() -> bool {
+    let zeros = hx("000000")
+    let ones = hx("ffffff")
+    var out: bytes = seq_new()
+    agate::base64_encode(Base64::Standard, &zeros, &mut out)
+    agate::base64_encode(Base64::Standard, &ones, &mut out)
+    agate::base64_encode(Base64::UrlSafe, &ones, &mut out)
+    return std::bytes_eq_str(&out, "AAAA////____")
+}
+
+// Decoding the 64 symbols in order gives the bit pattern 000000 000001 ...,
+// and encoding that gives the alphabet back.
+fn test_base64_whole_alphabet() -> bool {
+    let alphabet = std::bytes_from_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let url = std::bytes_from_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    var raw: bytes = seq_new()
+    var raw_url: bytes = seq_new()
+    match agate::base64_decode(Base64::Standard, &alphabet, &mut raw) {
+        Ok(n) => { if n != 48 { return false } }
+        Err(e) => { return false }
+    }
+    match agate::base64_decode(Base64::UrlSafe, &url, &mut raw_url) {
+        Ok(n) => { if n != 48 { return false } }
+        Err(e) => { return false }
+    }
+    if !std::bytes_eq(&raw, &raw_url) || raw[0] != 0 || raw[1] != 16 || raw[2] != 131 || raw[47] != 191 {
+        return false
+    }
+    var back: bytes = seq_new()
+    var back_url: bytes = seq_new()
+    agate::base64_encode(Base64::Standard, &raw, &mut back)
+    agate::base64_encode(Base64::UrlSafe, &raw, &mut back_url)
+    return std::bytes_eq(&back, &alphabet) && std::bytes_eq(&back_url, &url)
+}
+
+fn test_base64_encode_appends_to_existing_output() -> bool {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "data:")
+    let src = std::bytes_from_str("hi")
+    agate::base64_encode(Base64::Standard, &src, &mut out)
+    agate::base64_encode(Base64::StandardNoPad, &src, &mut out)
+    return std::bytes_eq_str(&out, "data:aGk=aGk")
+}
+
+fn test_base64_decode_appends_and_counts_only_new_bytes() -> bool {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "say ")
+    let src = std::bytes_from_str("aGk=")
+    match agate::base64_decode(Base64::Standard, &src, &mut out) {
+        Ok(n) => { return n == 2 && std::bytes_eq_str(&out, "say hi") }
+        Err(e) => { return false }
+    }
+}
+
+// Every length from 0 to 70, every variant: the encoding has the predicted
+// length, decodes back to the input, and fits the predicted maximum.
+fn test_base64_round_trip_lengths_0_to_70() -> bool {
+    for v in 0..4 {
+        for n in 0..71 {
+            let src = fill(n, n + v)
+            var enc: bytes = seq_new()
+            agate::base64_encode(b64_variant(v), &src, &mut enc)
+            if (len(enc) as i64) != agate::base64_encoded_len(b64_variant(v), n) {
+                return false
+            }
+            var dec: bytes = seq_new()
+            match agate::base64_decode(b64_variant(v), &enc, &mut dec) {
+                Ok(count) => { if count != n { return false } }
+                Err(e) => { return false }
+            }
+            if !std::bytes_eq(&src, &dec) || agate::base64_decoded_len_max(len(enc)) < n {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// All 256 byte values, at each of the three positions in a group.
+fn test_base64_round_trip_all_byte_values() -> bool {
+    for v in 0..4 {
+        for shift in 0..3 {
+            var src = fill(shift, 5)
+            let every = all_bytes()
+            std::append_bytes(&mut src, &every)
+            var enc: bytes = seq_new()
+            agate::base64_encode(b64_variant(v), &src, &mut enc)
+            var dec: bytes = seq_new()
+            match agate::base64_decode(b64_variant(v), &enc, &mut dec) {
+                Ok(count) => { if count != 256 + shift { return false } }
+                Err(e) => { return false }
+            }
+            if !std::bytes_eq(&src, &dec) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The 3-byte boundary: 2, 3 and 4 bytes, padded and not.
+fn test_base64_three_byte_boundary() -> bool {
+    return e64(Base64::Standard, "ab", "YWI=") && e64(Base64::Standard, "abc", "YWJj") &&
+        e64(Base64::Standard, "abcd", "YWJjZA==") &&
+        e64(Base64::StandardNoPad, "ab", "YWI") && e64(Base64::StandardNoPad, "abc", "YWJj") &&
+        e64(Base64::StandardNoPad, "abcd", "YWJjZA") &&
+        d64(Base64::Standard, "YWI=", "ab") && d64(Base64::Standard, "YWJj", "abc") &&
+        d64(Base64::Standard, "YWJjZA==", "abcd") &&
+        d64(Base64::StandardNoPad, "YWI", "ab") && d64(Base64::StandardNoPad, "YWJjZA", "abcd")
+}
+
+// ---------------------------------------------------------------------------
+// Base64: strict decoding errors
+// ---------------------------------------------------------------------------
+
+fn test_base64_invalid_byte_offsets() -> bool {
+    return x64(Base64::Standard, "!m9v", DecodeError::InvalidByte(0)) &&
+        x64(Base64::Standard, "Zm9vY*Fy", DecodeError::InvalidByte(5)) &&
+        x64(Base64::Standard, "Zm9vYmF.", DecodeError::InvalidByte(7)) &&
+        x64(Base64::Standard, "Zg.=", DecodeError::InvalidByte(2)) &&
+        x64(Base64::Standard, "Zm9v\x00", DecodeError::InvalidByte(4)) &&
+        x64(Base64::Standard, "Zm9v\xc3\xa9", DecodeError::InvalidByte(4))
+}
+
+fn test_base64_strict_rejects_white_space() -> bool {
+    return x64(Base64::Standard, "Zm9v\n", DecodeError::InvalidByte(4)) &&
+        x64(Base64::Standard, "Zm 9v", DecodeError::InvalidByte(2)) &&
+        x64(Base64::Standard, " Zm9v", DecodeError::InvalidByte(0)) &&
+        x64(Base64::Standard, "Zm9v\r\nYmFy", DecodeError::InvalidByte(4))
+}
+
+fn test_base64_alphabets_do_not_mix() -> bool {
+    return x64(Base64::Standard, "-_8=", DecodeError::InvalidByte(0)) &&
+        x64(Base64::Standard, "A_8=", DecodeError::InvalidByte(1)) &&
+        x64(Base64::UrlSafe, "+/8=", DecodeError::InvalidByte(0)) &&
+        x64(Base64::UrlSafe, "A/8=", DecodeError::InvalidByte(1)) &&
+        x64(Base64::UrlSafeNoPad, "ab+", DecodeError::InvalidByte(2)) &&
+        d64(Base64::UrlSafe, "LV8_", "-_?") && d64(Base64::Standard, "Kys/", "++?")
+}
+
+fn test_base64_invalid_length() -> bool {
+    return x64(Base64::Standard, "Q", DecodeError::InvalidLength(1)) &&
+        x64(Base64::Standard, "QUJDR", DecodeError::InvalidLength(5)) &&
+        x64(Base64::StandardNoPad, "Q", DecodeError::InvalidLength(1)) &&
+        x64(Base64::StandardNoPad, "QUJDR", DecodeError::InvalidLength(5)) &&
+        x64(Base64::Standard, "Q===", DecodeError::InvalidLength(1)) &&
+        x64(Base64::Standard, "QUJDR===", DecodeError::InvalidLength(5))
+}
+
+fn test_base64_missing_padding() -> bool {
+    return x64(Base64::Standard, "QQ", DecodeError::InvalidPadding(2)) &&
+        x64(Base64::Standard, "QUI", DecodeError::InvalidPadding(3)) &&
+        x64(Base64::UrlSafe, "QUJDQQ", DecodeError::InvalidPadding(6)) &&
+        x64(Base64::Standard, "QQ=", DecodeError::InvalidPadding(3)) &&
+        x64(Base64::Standard, "QUJDQQ=", DecodeError::InvalidPadding(7))
+}
+
+fn test_base64_excess_or_misplaced_padding() -> bool {
+    return x64(Base64::Standard, "QQ===", DecodeError::InvalidPadding(4)) &&
+        x64(Base64::Standard, "QUI==", DecodeError::InvalidPadding(4)) &&
+        x64(Base64::Standard, "=", DecodeError::InvalidPadding(0)) &&
+        x64(Base64::Standard, "====", DecodeError::InvalidPadding(0)) &&
+        x64(Base64::Standard, "QUJD=", DecodeError::InvalidPadding(4)) &&
+        x64(Base64::Standard, "QUJD====", DecodeError::InvalidPadding(4)) &&
+        x64(Base64::Standard, "=QQ=", DecodeError::InvalidPadding(0))
+}
+
+fn test_base64_no_pad_variant_rejects_padding() -> bool {
+    return x64(Base64::StandardNoPad, "QQ==", DecodeError::InvalidPadding(2)) &&
+        x64(Base64::StandardNoPad, "QUI=", DecodeError::InvalidPadding(3)) &&
+        x64(Base64::UrlSafeNoPad, "QUJDQQ==", DecodeError::InvalidPadding(6)) &&
+        x64(Base64::UrlSafeNoPad, "QUJD=", DecodeError::InvalidPadding(4))
+}
+
+// "QQ==" is the canonical encoding of "A". "QR==" has the same six data bits
+// that matter plus a stray 1 in the unused four; RFC 4648 section 3.5 lets a
+// decoder reject it.
+fn test_base64_non_canonical_trailing_bits() -> bool {
+    return d64(Base64::Standard, "QQ==", "A") &&
+        x64(Base64::Standard, "QR==", DecodeError::NonCanonical(1)) &&
+        x64(Base64::Standard, "QZ==", DecodeError::NonCanonical(1)) &&
+        x64(Base64::Standard, "Qf==", DecodeError::NonCanonical(1)) &&
+        d64(Base64::Standard, "QUI=", "AB") &&
+        x64(Base64::Standard, "QUJ=", DecodeError::NonCanonical(2)) &&
+        x64(Base64::Standard, "QUK=", DecodeError::NonCanonical(2)) &&
+        x64(Base64::Standard, "QUL=", DecodeError::NonCanonical(2)) &&
+        x64(Base64::Standard, "QUJDQR==", DecodeError::NonCanonical(5))
+}
+
+fn test_base64_non_canonical_without_padding() -> bool {
+    return d64(Base64::StandardNoPad, "QQ", "A") &&
+        x64(Base64::StandardNoPad, "QR", DecodeError::NonCanonical(1)) &&
+        x64(Base64::StandardNoPad, "QUJ", DecodeError::NonCanonical(2)) &&
+        x64(Base64::UrlSafeNoPad, "QUJDQUJ", DecodeError::NonCanonical(6))
+}
+
+fn test_base64_data_after_padding() -> bool {
+    return x64(Base64::Standard, "QQ==QQ==", DecodeError::TrailingData(4)) &&
+        x64(Base64::Standard, "QUI=Q", DecodeError::TrailingData(4)) &&
+        x64(Base64::Standard, "QQ=Q", DecodeError::TrailingData(3)) &&
+        x64(Base64::Standard, "QQ==\n", DecodeError::TrailingData(4)) &&
+        x64(Base64::Standard, "QQ==!", DecodeError::TrailingData(4))
+}
+
+// When several things are wrong, the one at the lowest offset is reported.
+fn test_base64_first_error_wins() -> bool {
+    return x64(Base64::Standard, "Q!R=x", DecodeError::InvalidByte(1)) &&
+        x64(Base64::Standard, "QR=", DecodeError::NonCanonical(1)) &&
+        x64(Base64::StandardNoPad, "QR==", DecodeError::NonCanonical(1)) &&
+        x64(Base64::Standard, "QR==QQ==", DecodeError::NonCanonical(1)) &&
+        x64(Base64::Standard, "Q=!", DecodeError::InvalidLength(1))
+}
+
+// An error after many good groups removes everything the call appended.
+fn test_base64_error_restores_output() -> bool {
+    let data = fill(300, 3)
+    var enc: bytes = seq_new()
+    agate::base64_encode(Base64::Standard, &data, &mut enc)
+    push(enc, '#')
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "before")
+    let r = agate::base64_decode(Base64::Standard, &enc, &mut out)
+    return fails(r, DecodeError::InvalidByte(400)) && std::bytes_eq_str(&out, "before")
+}
+
+// ---------------------------------------------------------------------------
+// Base64: lenient decoding
+// ---------------------------------------------------------------------------
+
+fn test_base64_lenient_skips_white_space() -> bool {
+    return l64(Base64::Standard, "Zm9v\r\nYmFy\r\n", "foobar") &&
+        l64(Base64::Standard, " Z m 9 v ", "foo") &&
+        l64(Base64::Standard, "Zm\t9v\x0b\x0cYg==", "foob") &&
+        l64(Base64::Standard, "\n\n", "") &&
+        l64(Base64::Standard, "", "")
+}
+
+fn test_base64_lenient_padding_is_optional() -> bool {
+    return l64(Base64::Standard, "Zg", "f") && l64(Base64::Standard, "Zg==", "f") &&
+        l64(Base64::Standard, "Zm8", "fo") && l64(Base64::Standard, "Zm8=", "fo") &&
+        l64(Base64::StandardNoPad, "Zg==", "f") && l64(Base64::UrlSafeNoPad, "Zm8=", "fo") &&
+        l64(Base64::UrlSafe, "LV8_Pw", "-_??")
+}
+
+fn test_base64_lenient_white_space_around_padding() -> bool {
+    return l64(Base64::Standard, "Zg = =\n", "f") &&
+        l64(Base64::Standard, "Zg\n==", "f") &&
+        l64(Base64::Standard, "Zm8=\r\n\r\n", "fo")
+}
+
+// Offsets count every input byte, skipped white space too.
+fn test_base64_lenient_error_offsets_count_white_space() -> bool {
+    return xl64(Base64::Standard, "QU\nJ!", DecodeError::InvalidByte(4)) &&
+        xl64(Base64::Standard, "Q\nR", DecodeError::NonCanonical(2)) &&
+        xl64(Base64::Standard, "Q\n", DecodeError::InvalidLength(2)) &&
+        xl64(Base64::Standard, "QUJD\nQ", DecodeError::InvalidLength(6)) &&
+        xl64(Base64::Standard, "Q\n=", DecodeError::InvalidLength(2))
+}
+
+fn test_base64_lenient_still_rejects_bad_padding_and_trailing_data() -> bool {
+    return xl64(Base64::Standard, "QQ=", DecodeError::InvalidPadding(3)) &&
+        xl64(Base64::Standard, "QQ=\n", DecodeError::InvalidPadding(4)) &&
+        xl64(Base64::Standard, "QQ===", DecodeError::InvalidPadding(4)) &&
+        xl64(Base64::Standard, "QQ== Q", DecodeError::TrailingData(5)) &&
+        xl64(Base64::Standard, "QQ==\nQQ==", DecodeError::TrailingData(5)) &&
+        xl64(Base64::Standard, " =", DecodeError::InvalidPadding(1)) &&
+        xl64(Base64::Standard, "QR==", DecodeError::NonCanonical(1))
+}
+
+fn test_base64_lenient_keeps_the_alphabet_strict() -> bool {
+    return xl64(Base64::Standard, "-_8=", DecodeError::InvalidByte(0)) &&
+        xl64(Base64::UrlSafe, "ab+/", DecodeError::InvalidByte(2)) &&
+        xl64(Base64::Standard, "Zm9v\x00", DecodeError::InvalidByte(4))
+}
+
+// ---------------------------------------------------------------------------
+// Base64: line wrapping and lengths
+// ---------------------------------------------------------------------------
+
+// MIME (RFC 2045 section 6.8): lines of at most 76 characters, CR LF.
+fn test_base64_lines_mime() -> bool {
+    let exact = fill(57, 1)
+    var out: bytes = seq_new()
+    agate::base64_encode_lines(Base64::Standard, &exact, 76, true, &mut out)
+    if len(out) != 78 || out[76] != '\r' || out[77] != '\n' {
+        return false
+    }
+    let more = fill(58, 1)
+    var two: bytes = seq_new()
+    agate::base64_encode_lines(Base64::Standard, &more, 76, true, &mut two)
+    return len(two) == 78 + 4 + 2 && two[76] == '\r' && two[77] == '\n' && two[81] == '=' &&
+        two[82] == '\r' && two[83] == '\n'
+}
+
+// PEM (RFC 7468 section 2): lines of exactly 64 characters except the last, LF.
+fn test_base64_lines_pem() -> bool {
+    let src = fill(49, 2)
+    var out: bytes = seq_new()
+    agate::base64_encode_lines(Base64::Standard, &src, 64, false, &mut out)
+    if len(out) != 65 + 5 || out[64] != '\n' || out[69] != '\n' || out[68] != '=' {
+        return false
+    }
+    var back: bytes = seq_new()
+    match agate::base64_decode_lenient(Base64::Standard, &out, &mut back) {
+        Ok(n) => { return n == 49 && std::bytes_eq(&back, &src) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_base64_lines_small_widths() -> bool {
+    let src = std::bytes_from_str("foobar!")
+    var five: bytes = seq_new()
+    var one: bytes = seq_new()
+    agate::base64_encode_lines(Base64::Standard, &src, 5, false, &mut five)
+    agate::base64_encode_lines(Base64::StandardNoPad, &src, 1, true, &mut one)
+    // "Zm9vYmFyIQ==" in fives: the padding is split across lines.
+    return std::bytes_eq_str(&five, "Zm9vY\nmFyIQ\n==\n") &&
+        std::bytes_eq_str(&one, "Z\r\nm\r\n9\r\nv\r\nY\r\nm\r\nF\r\ny\r\nI\r\nQ\r\n")
+}
+
+fn test_base64_lines_empty_and_unwrapped() -> bool {
+    let empty: bytes = seq_new()
+    var out: bytes = seq_new()
+    agate::base64_encode_lines(Base64::Standard, &empty, 76, true, &mut out)
+    if len(out) != 0 {
+        return false
+    }
+    let src = std::bytes_from_str("foobar")
+    agate::base64_encode_lines(Base64::Standard, &src, 0, true, &mut out)
+    agate::base64_encode_lines(Base64::Standard, &src, -5, false, &mut out)
+    return std::bytes_eq_str(&out, "Zm9vYmFyZm9vYmFy")
+}
+
+// Wrapped output of every length decodes back with the lenient decoder, and
+// no line is longer than the width.
+fn test_base64_lines_round_trip() -> bool {
+    for n in 0..71 {
+        let src = fill(n, 9)
+        var enc: bytes = seq_new()
+        agate::base64_encode_lines(Base64::UrlSafe, &src, 16, true, &mut enc)
+        var run = 0
+        for c in &enc {
+            if *c == '\n' {
+                run = 0
+            } else if *c != '\r' {
+                run += 1
+                if run > 16 {
+                    return false
+                }
+            }
+        }
+        if n > 0 && enc[len(enc) - 1] != '\n' {
+            return false
+        }
+        var dec: bytes = seq_new()
+        match agate::base64_decode_lenient(Base64::UrlSafe, &enc, &mut dec) {
+            Ok(count) => { if count != n { return false } }
+            Err(e) => { return false }
+        }
+        if !std::bytes_eq(&src, &dec) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_base64_encoded_len() -> bool {
+    return agate::base64_encoded_len(Base64::Standard, 0) == 0 &&
+        agate::base64_encoded_len(Base64::Standard, 1) == 4 &&
+        agate::base64_encoded_len(Base64::Standard, 2) == 4 &&
+        agate::base64_encoded_len(Base64::Standard, 3) == 4 &&
+        agate::base64_encoded_len(Base64::UrlSafe, 4) == 8 &&
+        agate::base64_encoded_len(Base64::StandardNoPad, 0) == 0 &&
+        agate::base64_encoded_len(Base64::StandardNoPad, 1) == 2 &&
+        agate::base64_encoded_len(Base64::StandardNoPad, 2) == 3 &&
+        agate::base64_encoded_len(Base64::StandardNoPad, 3) == 4 &&
+        agate::base64_encoded_len(Base64::UrlSafeNoPad, 4) == 6 &&
+        agate::base64_encoded_len(Base64::Standard, -1) == 0
+}
+
+// The result does not wrap for the largest `i32`.
+fn test_base64_encoded_len_of_i32_max() -> bool {
+    return agate::base64_encoded_len(Base64::Standard, 2147483647) == 2863311532 &&
+        agate::base64_encoded_len(Base64::StandardNoPad, 2147483647) == 2863311530 &&
+        agate::base64_encoded_len(Base64::Standard, 1610612733) == 2147483644 &&
+        agate::base64_encoded_len(Base64::Standard, 1610612734) == 2147483648
+}
+
+fn test_base64_decoded_len_max() -> bool {
+    return agate::base64_decoded_len_max(0) == 0 && agate::base64_decoded_len_max(1) == 0 &&
+        agate::base64_decoded_len_max(2) == 1 && agate::base64_decoded_len_max(3) == 2 &&
+        agate::base64_decoded_len_max(4) == 3 && agate::base64_decoded_len_max(6) == 4 &&
+        agate::base64_decoded_len_max(-4) == 0 &&
+        agate::base64_decoded_len_max(2147483647) == 1610612735
+}
+
+// ---------------------------------------------------------------------------
+// Base32
+// ---------------------------------------------------------------------------
+
+// RFC 4648 section 10.
+fn test_base32_rfc4648_vectors_encode() -> bool {
+    return e32(Base32::Standard, "", "") &&
+        e32(Base32::Standard, "f", "MY======") &&
+        e32(Base32::Standard, "fo", "MZXQ====") &&
+        e32(Base32::Standard, "foo", "MZXW6===") &&
+        e32(Base32::Standard, "foob", "MZXW6YQ=") &&
+        e32(Base32::Standard, "fooba", "MZXW6YTB") &&
+        e32(Base32::Standard, "foobar", "MZXW6YTBOI======")
+}
+
+// RFC 4648 section 10.
+fn test_base32_rfc4648_vectors_decode() -> bool {
+    return d32(Base32::Standard, "", "") &&
+        d32(Base32::Standard, "MY======", "f") &&
+        d32(Base32::Standard, "MZXQ====", "fo") &&
+        d32(Base32::Standard, "MZXW6===", "foo") &&
+        d32(Base32::Standard, "MZXW6YQ=", "foob") &&
+        d32(Base32::Standard, "MZXW6YTB", "fooba") &&
+        d32(Base32::Standard, "MZXW6YTBOI======", "foobar")
+}
+
+// RFC 4648 section 10.
+fn test_base32hex_rfc4648_vectors_encode() -> bool {
+    return e32(Base32::Hex, "", "") &&
+        e32(Base32::Hex, "f", "CO======") &&
+        e32(Base32::Hex, "fo", "CPNG====") &&
+        e32(Base32::Hex, "foo", "CPNMU===") &&
+        e32(Base32::Hex, "foob", "CPNMUOG=") &&
+        e32(Base32::Hex, "fooba", "CPNMUOJ1") &&
+        e32(Base32::Hex, "foobar", "CPNMUOJ1E8======")
+}
+
+// RFC 4648 section 10.
+fn test_base32hex_rfc4648_vectors_decode() -> bool {
+    return d32(Base32::Hex, "", "") &&
+        d32(Base32::Hex, "CO======", "f") &&
+        d32(Base32::Hex, "CPNG====", "fo") &&
+        d32(Base32::Hex, "CPNMU===", "foo") &&
+        d32(Base32::Hex, "CPNMUOG=", "foob") &&
+        d32(Base32::Hex, "CPNMUOJ1", "fooba") &&
+        d32(Base32::Hex, "CPNMUOJ1E8======", "foobar")
+}
+
+fn test_base32_no_pad_vectors() -> bool {
+    return e32(Base32::StandardNoPad, "f", "MY") && e32(Base32::StandardNoPad, "fo", "MZXQ") &&
+        e32(Base32::StandardNoPad, "foo", "MZXW6") && e32(Base32::StandardNoPad, "foob", "MZXW6YQ") &&
+        e32(Base32::StandardNoPad, "fooba", "MZXW6YTB") && e32(Base32::HexNoPad, "foobar", "CPNMUOJ1E8") &&
+        d32(Base32::StandardNoPad, "MY", "f") && d32(Base32::StandardNoPad, "MZXQ", "fo") &&
+        d32(Base32::StandardNoPad, "MZXW6", "foo") && d32(Base32::StandardNoPad, "MZXW6YQ", "foob") &&
+        d32(Base32::StandardNoPad, "MZXW6YTB", "fooba") && d32(Base32::HexNoPad, "CPNMUOJ1E8", "foobar")
+}
+
+// Decoding the 32 symbols in order gives the bit pattern 00000 00001 ...
+fn test_base32_whole_alphabets() -> bool {
+    let standard = std::bytes_from_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+    let hex = std::bytes_from_str("0123456789ABCDEFGHIJKLMNOPQRSTUV")
+    var raw: bytes = seq_new()
+    var raw_hex: bytes = seq_new()
+    match agate::base32_decode(Base32::Standard, &standard, &mut raw) {
+        Ok(n) => { if n != 20 { return false } }
+        Err(e) => { return false }
+    }
+    match agate::base32_decode(Base32::Hex, &hex, &mut raw_hex) {
+        Ok(n) => { if n != 20 { return false } }
+        Err(e) => { return false }
+    }
+    if !std::bytes_eq(&raw, &raw_hex) || raw[0] != 0 || raw[1] != 68 || raw[19] != 223 {
+        return false
+    }
+    var back: bytes = seq_new()
+    var back_hex: bytes = seq_new()
+    agate::base32_encode(Base32::Standard, &raw, &mut back)
+    agate::base32_encode(Base32::Hex, &raw, &mut back_hex)
+    return std::bytes_eq(&back, &standard) && std::bytes_eq(&back_hex, &hex)
+}
+
+fn test_base32_round_trip_lengths_0_to_70() -> bool {
+    for v in 0..4 {
+        for n in 0..71 {
+            let src = fill(n, n + v + 40)
+            var enc: bytes = seq_new()
+            agate::base32_encode(b32_variant(v), &src, &mut enc)
+            if (len(enc) as i64) != agate::base32_encoded_len(b32_variant(v), n) {
+                return false
+            }
+            var dec: bytes = seq_new()
+            match agate::base32_decode(b32_variant(v), &enc, &mut dec) {
+                Ok(count) => { if count != n { return false } }
+                Err(e) => { return false }
+            }
+            if !std::bytes_eq(&src, &dec) || agate::base32_decoded_len_max(len(enc)) < n {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// All 256 byte values, at each of the five positions in a group.
+fn test_base32_round_trip_all_byte_values() -> bool {
+    for v in 0..4 {
+        for shift in 0..5 {
+            var src = fill(shift, 5)
+            let every = all_bytes()
+            std::append_bytes(&mut src, &every)
+            var enc: bytes = seq_new()
+            agate::base32_encode(b32_variant(v), &src, &mut enc)
+            var dec: bytes = seq_new()
+            match agate::base32_decode(b32_variant(v), &enc, &mut dec) {
+                Ok(count) => { if count != 256 + shift { return false } }
+                Err(e) => { return false }
+            }
+            if !std::bytes_eq(&src, &dec) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// The 5-byte boundary: 4, 5 and 6 bytes.
+fn test_base32_five_byte_boundary() -> bool {
+    return e32(Base32::Standard, "abcd", "MFRGGZA=") && e32(Base32::Standard, "abcde", "MFRGGZDF") &&
+        e32(Base32::Standard, "abcdef", "MFRGGZDFMY======") &&
+        e32(Base32::StandardNoPad, "abcdef", "MFRGGZDFMY") &&
+        d32(Base32::Standard, "MFRGGZA=", "abcd") && d32(Base32::Standard, "MFRGGZDF", "abcde") &&
+        d32(Base32::Standard, "MFRGGZDFMY======", "abcdef")
+}
+
+fn test_base32_strict_rejects_lower_case() -> bool {
+    return x32(Base32::Standard, "my======", DecodeError::InvalidByte(0)) &&
+        x32(Base32::Standard, "MZXw6===", DecodeError::InvalidByte(3)) &&
+        x32(Base32::Hex, "co======", DecodeError::InvalidByte(0)) &&
+        x32(Base32::HexNoPad, "CPNMUOj1", DecodeError::InvalidByte(6))
+}
+
+fn test_base32_ignore_case_accepts_lower_case_only() -> bool {
+    let src = std::bytes_from_str("mzXw6ytBoi======")
+    var out: bytes = seq_new()
+    match agate::base32_decode_ignore_case(Base32::Standard, &src, &mut out) {
+        Ok(n) => { if n != 6 || !std::bytes_eq_str(&out, "foobar") { return false } }
+        Err(e) => { return false }
+    }
+    let hex = std::bytes_from_str("cpnmuoj1e8")
+    var out_hex: bytes = seq_new()
+    match agate::base32_decode_ignore_case(Base32::HexNoPad, &hex, &mut out_hex) {
+        Ok(n) => { if !std::bytes_eq_str(&out_hex, "foobar") { return false } }
+        Err(e) => { return false }
+    }
+    // Still strict about everything else.
+    let spaced = std::bytes_from_str("mzxw 6ytb")
+    let unpadded = std::bytes_from_str("my")
+    var sink: bytes = seq_new()
+    return fails(agate::base32_decode_ignore_case(Base32::Standard, &spaced, &mut sink), DecodeError::InvalidByte(4)) &&
+        fails(agate::base32_decode_ignore_case(Base32::Standard, &unpadded, &mut sink), DecodeError::InvalidPadding(2)) &&
+        len(sink) == 0
+}
+
+fn test_base32_alphabet_edges() -> bool {
+    return x32(Base32::Standard, "M0======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Standard, "M1======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Standard, "M8======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Standard, "M9======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Hex, "CW======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Hex, "CZ======", DecodeError::InvalidByte(1)) &&
+        x32(Base32::Standard, "MZXW6YT\n", DecodeError::InvalidByte(7)) &&
+        x32(Base32::Standard, "MZXW-6YTB", DecodeError::InvalidByte(4))
+}
+
+// A final group of 1, 3 or 6 symbols cannot encode whole bytes.
+fn test_base32_invalid_length() -> bool {
+    return x32(Base32::StandardNoPad, "M", DecodeError::InvalidLength(1)) &&
+        x32(Base32::StandardNoPad, "MZX", DecodeError::InvalidLength(3)) &&
+        x32(Base32::StandardNoPad, "MZXW6Y", DecodeError::InvalidLength(6)) &&
+        x32(Base32::Standard, "MZXW6YTBM", DecodeError::InvalidLength(9)) &&
+        x32(Base32::Standard, "M=======", DecodeError::InvalidLength(1)) &&
+        x32(Base32::Standard, "MZX=====", DecodeError::InvalidLength(3)) &&
+        x32(Base32::Standard, "MZXW6Y==", DecodeError::InvalidLength(6))
+}
+
+fn test_base32_padding_errors() -> bool {
+    return x32(Base32::Standard, "MY", DecodeError::InvalidPadding(2)) &&
+        x32(Base32::Standard, "MZXW6YQ", DecodeError::InvalidPadding(7)) &&
+        x32(Base32::Standard, "MY=====", DecodeError::InvalidPadding(7)) &&
+        x32(Base32::Standard, "MY=======", DecodeError::InvalidPadding(8)) &&
+        x32(Base32::Standard, "MZXW6YTB=", DecodeError::InvalidPadding(8)) &&
+        x32(Base32::Standard, "========", DecodeError::InvalidPadding(0)) &&
+        x32(Base32::StandardNoPad, "MY======", DecodeError::InvalidPadding(2)) &&
+        x32(Base32::HexNoPad, "CPNMUOG=", DecodeError::InvalidPadding(7))
+}
+
+// One case per tail length: 2 symbols leave 2 unused bits, 4 leave 4,
+// 5 leave 1 and 7 leave 3. The accepted neighbour is listed beside each.
+fn test_base32_non_canonical_trailing_bits() -> bool {
+    return d32(Base32::Standard, "MY======", "f") &&
+        x32(Base32::Standard, "MZ======", DecodeError::NonCanonical(1)) &&
+        d32(Base32::Standard, "MZXQ====", "fo") &&
+        x32(Base32::Standard, "MZXR====", DecodeError::NonCanonical(3)) &&
+        d32(Base32::Standard, "MZXW6===", "foo") &&
+        x32(Base32::Standard, "MZXW7===", DecodeError::NonCanonical(4)) &&
+        d32(Base32::Standard, "MZXW6YQ=", "foob") &&
+        x32(Base32::Standard, "MZXW6YR=", DecodeError::NonCanonical(6)) &&
+        x32(Base32::StandardNoPad, "MZ", DecodeError::NonCanonical(1)) &&
+        x32(Base32::StandardNoPad, "MZXW6YR", DecodeError::NonCanonical(6)) &&
+        x32(Base32::Hex, "CP======", DecodeError::NonCanonical(1))
+}
+
+fn test_base32_data_after_padding() -> bool {
+    return x32(Base32::Standard, "MY======MY======", DecodeError::TrailingData(8)) &&
+        x32(Base32::Standard, "MY=Y====", DecodeError::TrailingData(3)) &&
+        x32(Base32::Standard, "MZXW6YQ=\n", DecodeError::TrailingData(8))
+}
+
+fn test_base32_lenient() -> bool {
+    return l32(Base32::Standard, "mzxw 6ytb oi", "foobar") &&
+        l32(Base32::Standard, "MZXW6YTBOI======\n", "foobar") &&
+        l32(Base32::StandardNoPad, "MZXW6YQ=", "foob") &&
+        l32(Base32::Hex, "cpnm\tuoj1\r\ne8", "foobar") &&
+        l32(Base32::Standard, " \n", "") &&
+        xl32(Base32::Standard, "mzxw-6ytb", DecodeError::InvalidByte(4)) &&
+        xl32(Base32::Standard, "mz xw 6y", DecodeError::InvalidLength(8)) &&
+        xl32(Base32::Standard, "m z", DecodeError::NonCanonical(2)) &&
+        xl32(Base32::Standard, "MY=====", DecodeError::InvalidPadding(7)) &&
+        xl32(Base32::Standard, "MY====== MY", DecodeError::TrailingData(9)) &&
+        xl32(Base32::Standard, "m1", DecodeError::InvalidByte(1))
+}
+
+fn test_base32_lines() -> bool {
+    let src = std::bytes_from_str("foobar")
+    var out: bytes = seq_new()
+    agate::base32_encode_lines(Base32::Standard, &src, 6, false, &mut out)
+    if !std::bytes_eq_str(&out, "MZXW6Y\nTBOI==\n====\n") {
+        return false
+    }
+    var crlf: bytes = seq_new()
+    agate::base32_encode_lines(Base32::HexNoPad, &src, 8, true, &mut crlf)
+    if !std::bytes_eq_str(&crlf, "CPNMUOJ1\r\nE8\r\n") {
+        return false
+    }
+    var plain: bytes = seq_new()
+    let empty: bytes = seq_new()
+    agate::base32_encode_lines(Base32::Standard, &empty, 8, true, &mut plain)
+    agate::base32_encode_lines(Base32::Standard, &src, 0, true, &mut plain)
+    var back: bytes = seq_new()
+    match agate::base32_decode_lenient(Base32::Standard, &out, &mut back) {
+        Ok(n) => { return std::bytes_eq_str(&back, "foobar") && std::bytes_eq_str(&plain, "MZXW6YTBOI======") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_base32_encoded_len() -> bool {
+    return agate::base32_encoded_len(Base32::Standard, 0) == 0 &&
+        agate::base32_encoded_len(Base32::Standard, 1) == 8 &&
+        agate::base32_encoded_len(Base32::Standard, 5) == 8 &&
+        agate::base32_encoded_len(Base32::Hex, 6) == 16 &&
+        agate::base32_encoded_len(Base32::StandardNoPad, 1) == 2 &&
+        agate::base32_encoded_len(Base32::StandardNoPad, 2) == 4 &&
+        agate::base32_encoded_len(Base32::StandardNoPad, 3) == 5 &&
+        agate::base32_encoded_len(Base32::StandardNoPad, 4) == 7 &&
+        agate::base32_encoded_len(Base32::HexNoPad, 5) == 8 &&
+        agate::base32_encoded_len(Base32::Standard, -3) == 0 &&
+        agate::base32_encoded_len(Base32::Standard, 1342177275) == 2147483640 &&
+        agate::base32_encoded_len(Base32::Standard, 1342177276) == 2147483648 &&
+        agate::base32_encoded_len(Base32::Standard, 2147483647) == 3435973840
+}
+
+fn test_base32_decoded_len_max() -> bool {
+    return agate::base32_decoded_len_max(0) == 0 && agate::base32_decoded_len_max(1) == 0 &&
+        agate::base32_decoded_len_max(2) == 1 && agate::base32_decoded_len_max(3) == 1 &&
+        agate::base32_decoded_len_max(4) == 2 && agate::base32_decoded_len_max(5) == 3 &&
+        agate::base32_decoded_len_max(6) == 3 && agate::base32_decoded_len_max(7) == 4 &&
+        agate::base32_decoded_len_max(8) == 5 && agate::base32_decoded_len_max(-1) == 0 &&
+        agate::base32_decoded_len_max(2147483647) == 1342177279
+}
+
+// ---------------------------------------------------------------------------
+// Hex
+// ---------------------------------------------------------------------------
+
+// RFC 4648 section 10 (base16 is upper case).
+fn test_hex_rfc4648_vectors() -> bool {
+    let inputs = "foobar"
+    let want = "666F6F626172"
+    let src = std::bytes_from_str(&inputs)
+    let all = std::bytes_from_str(&want)
+    for n in 0..7 {
+        var enc: bytes = seq_new()
+        agate::hex_encode_upper(src[0:n], &mut enc)
+        if !std::bytes_eq(&enc, all[0:2 * n]) {
+            return false
+        }
+        var dec: bytes = seq_new()
+        match agate::hex_decode(all[0:2 * n], &mut dec) {
+            Ok(count) => { if count != n || !std::bytes_eq(&dec, src[0:n]) { return false } }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+fn test_hex_encode_lower_and_upper() -> bool {
+    var src: bytes = seq_new()
+    push(src, 0)
+    push(src, 9)
+    push(src, 10)
+    push(src, 171)
+    push(src, 255)
+    var lower: bytes = seq_new()
+    var upper: bytes = seq_new()
+    agate::hex_encode(&src, &mut lower)
+    agate::hex_encode_upper(&src, &mut upper)
+    return std::bytes_eq_str(&lower, "00090aabff") && std::bytes_eq_str(&upper, "00090AABFF")
+}
+
+fn test_hex_decode_accepts_either_case() -> bool {
+    let src = std::bytes_from_str("00090aABfFDe")
+    var out: bytes = seq_new()
+    match agate::hex_decode(&src, &mut out) {
+        Ok(n) => {
+            return n == 6 && out[0] == 0 && out[1] == 9 && out[2] == 10 && out[3] == 171 &&
+                out[4] == 255 && out[5] == 222
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_hex_round_trip_all_byte_values() -> bool {
+    let src = all_bytes()
+    var lower: bytes = seq_new()
+    var upper: bytes = seq_new()
+    agate::hex_encode(&src, &mut lower)
+    agate::hex_encode_upper(&src, &mut upper)
+    var from_lower: bytes = seq_new()
+    var from_upper: bytes = seq_new()
+    match agate::hex_decode(&lower, &mut from_lower) {
+        Ok(n) => { if n != 256 { return false } }
+        Err(e) => { return false }
+    }
+    match agate::hex_decode(&upper, &mut from_upper) {
+        Ok(n) => { if n != 256 { return false } }
+        Err(e) => { return false }
+    }
+    return len(lower) == 512 && std::bytes_eq(&src, &from_lower) && std::bytes_eq(&src, &from_upper)
+}
+
+fn test_hex_empty() -> bool {
+    let empty: bytes = seq_new()
+    var out: bytes = seq_new()
+    agate::hex_encode(&empty, &mut out)
+    match agate::hex_decode(&empty, &mut out) {
+        Ok(n) => { return n == 0 && len(out) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_hex_odd_length() -> bool {
+    return xhex("a", DecodeError::InvalidLength(1)) &&
+        xhex("abc", DecodeError::InvalidLength(3)) &&
+        xhex("0011223", DecodeError::InvalidLength(7))
+}
+
+fn test_hex_bad_digit_offsets() -> bool {
+    return xhex("g0", DecodeError::InvalidByte(0)) &&
+        xhex("0g", DecodeError::InvalidByte(1)) &&
+        xhex("00G1", DecodeError::InvalidByte(2)) &&
+        xhex("0011 22", DecodeError::InvalidByte(4)) &&
+        xhex("0x41", DecodeError::InvalidByte(1)) &&
+        xhex("41\n", DecodeError::InvalidByte(2)) &&
+        xhex("4:", DecodeError::InvalidByte(1)) &&
+        xhex("4/", DecodeError::InvalidByte(1)) &&
+        xhex("4@", DecodeError::InvalidByte(1)) &&
+        xhex("4`", DecodeError::InvalidByte(1))
+}
+
+// A bad digit in an odd-length input is reported, being at the lower offset.
+fn test_hex_first_error_wins() -> bool {
+    return xhex("abz", DecodeError::InvalidByte(2)) &&
+        xhex("zab", DecodeError::InvalidByte(0))
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoding
+// ---------------------------------------------------------------------------
+
+// RFC 3986 section 2.3: the unreserved characters are never encoded.
+fn test_percent_unreserved_is_kept_by_every_set() -> bool {
+    let text = "ABCXYZabcxyz0189-._"
+    return pe(PercentSet::Component, &text, &text) && pe(PercentSet::Path, &text, &text) &&
+        pe(PercentSet::Form, &text, &text) &&
+        pe(PercentSet::Component, "~", "~") && pe(PercentSet::Path, "~", "~")
+}
+
+fn test_percent_component() -> bool {
+    return pe(PercentSet::Component, "a b", "a%20b") &&
+        pe(PercentSet::Component, "a/b?c=d&e", "a%2Fb%3Fc%3Dd%26e") &&
+        pe(PercentSet::Component, "100%", "100%25") &&
+        pe(PercentSet::Component, ":@!$'()*+,;", "%3A%40%21%24%27%28%29%2A%2B%2C%3B") &&
+        pe(PercentSet::Component, "", "")
+}
+
+// Output hex digits are upper case (RFC 3986 section 2.1), and each byte of
+// a UTF-8 sequence is encoded.
+fn test_percent_upper_case_hex_and_utf8() -> bool {
+    var src: bytes = seq_new()
+    std::append_str(&mut src, "é")
+    push(src, 0)
+    push(src, 255)
+    push(src, 127)
+    push(src, 10)
+    var out: bytes = seq_new()
+    agate::percent_encode(PercentSet::Component, &src, &mut out)
+    return std::bytes_eq_str(&out, "%C3%A9%00%FF%7F%0A")
+}
+
+fn test_percent_path() -> bool {
+    return pe(PercentSet::Path, "/a b/c:d@e", "/a%20b/c:d@e") &&
+        pe(PercentSet::Path, "!$&'()*+,;=", "!$&'()*+,;=") &&
+        pe(PercentSet::Path, "/x?y#z[1]", "/x%3Fy%23z%5B1%5D") &&
+        pe(PercentSet::Path, "50%/\"<>\\^`{|}", "50%25/%22%3C%3E%5C%5E%60%7B%7C%7D")
+}
+
+fn test_percent_form() -> bool {
+    return pe(PercentSet::Form, "a b+c", "a+b%2Bc") &&
+        pe(PercentSet::Form, "k=v&x~y*", "k%3Dv%26x%7Ey*") &&
+        pe(PercentSet::Form, "  ", "++") &&
+        pe(PercentSet::Form, "a/b", "a%2Fb")
+}
+
+// How many of the 256 byte values each set leaves alone: 66 unreserved; 66
+// plus `/ : @` and 11 sub-delimiters; 62 alphanumerics plus `* - . _`.
+fn test_percent_set_sizes() -> bool {
+    let every = all_bytes()
+    var counts: [i32] = seq_new()
+    for s in 0..3 {
+        var set = PercentSet::Component
+        if s == 1 { set = PercentSet::Path }
+        if s == 2 { set = PercentSet::Form }
+        var out: bytes = seq_new()
+        agate::percent_encode(set, &every, &mut out)
+        var escapes = 0
+        for c in &out {
+            if *c == '%' {
+                escapes += 1
+            }
+        }
+        push(counts, 256 - escapes)
+    }
+    // Form writes the space as `+`, which is not an escape.
+    return counts[0] == 66 && counts[1] == 80 && counts[2] == 67
+}
+
+fn test_percent_round_trip_all_byte_values() -> bool {
+    let every = all_bytes()
+    for s in 0..3 {
+        var set = PercentSet::Component
+        if s == 1 { set = PercentSet::Path }
+        if s == 2 { set = PercentSet::Form }
+        var enc: bytes = seq_new()
+        agate::percent_encode(set, &every, &mut enc)
+        var dec: bytes = seq_new()
+        match agate::percent_decode(set, &enc, &mut dec) {
+            Ok(n) => { if n != 256 { return false } }
+            Err(e) => { return false }
+        }
+        if !std::bytes_eq(&every, &dec) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_percent_decode() -> bool {
+    return pd(PercentSet::Component, "a%20b", "a b") &&
+        pd(PercentSet::Component, "%41%4a%4A%6f", "AJJo") &&
+        pd(PercentSet::Component, "", "") &&
+        pd(PercentSet::Component, "plain-text_.~", "plain-text_.~") &&
+        pd(PercentSet::Path, "/a b/?#[]", "/a b/?#[]") &&
+        pd(PercentSet::Component, "%2525", "%25") &&
+        pd(PercentSet::Component, "%C3%A9", "é") &&
+        pd(PercentSet::Component, "é", "é")
+}
+
+fn test_percent_decode_plus() -> bool {
+    return pd(PercentSet::Component, "a+b", "a+b") &&
+        pd(PercentSet::Path, "a+b", "a+b") &&
+        pd(PercentSet::Form, "a+b", "a b") &&
+        pd(PercentSet::Form, "a%2Bb+%20c", "a+b  c") &&
+        pd(PercentSet::Form, "+", " ")
+}
+
+fn test_percent_decode_to_arbitrary_bytes() -> bool {
+    let src = std::bytes_from_str("%00%ff%80x")
+    var out: bytes = seq_new()
+    match agate::percent_decode(PercentSet::Component, &src, &mut out) {
+        Ok(n) => { return n == 4 && out[0] == 0 && out[1] == 255 && out[2] == 128 && out[3] == 'x' }
+        Err(e) => { return false }
+    }
+}
+
+fn test_percent_decode_truncated_escape() -> bool {
+    return xpd(PercentSet::Component, "%", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "%4", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "abc%", DecodeError::InvalidEscape(3)) &&
+        xpd(PercentSet::Component, "abc%4", DecodeError::InvalidEscape(3)) &&
+        xpd(PercentSet::Form, "a+b%2", DecodeError::InvalidEscape(3))
+}
+
+fn test_percent_decode_bad_hex_digits() -> bool {
+    return xpd(PercentSet::Component, "%G1", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "%1G", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "ab%zzcd", DecodeError::InvalidEscape(2)) &&
+        xpd(PercentSet::Component, "%%41", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "%4%41", DecodeError::InvalidEscape(0)) &&
+        xpd(PercentSet::Component, "%41%4 ", DecodeError::InvalidEscape(3)) &&
+        xpd(PercentSet::Path, "%20%2x%zz", DecodeError::InvalidEscape(3)) &&
+        xpd(PercentSet::Component, "%+1", DecodeError::InvalidEscape(0))
+}
+
+// ---------------------------------------------------------------------------
+// Decode errors
+// ---------------------------------------------------------------------------
+
+fn test_decode_error_offset() -> bool {
+    return agate::decode_error_offset(DecodeError::InvalidByte(1)) == 1 &&
+        agate::decode_error_offset(DecodeError::InvalidLength(2)) == 2 &&
+        agate::decode_error_offset(DecodeError::InvalidPadding(3)) == 3 &&
+        agate::decode_error_offset(DecodeError::NonCanonical(4)) == 4 &&
+        agate::decode_error_offset(DecodeError::TrailingData(5)) == 5 &&
+        agate::decode_error_offset(DecodeError::InvalidEscape(6)) == 6
+}
+
+fn test_append_decode_error() -> bool {
+    var out: bytes = seq_new()
+    agate::append_decode_error(&mut out, DecodeError::InvalidByte(12))
+    push(out, '|')
+    agate::append_decode_error(&mut out, DecodeError::InvalidLength(1))
+    push(out, '|')
+    agate::append_decode_error(&mut out, DecodeError::InvalidPadding(2))
+    push(out, '|')
+    agate::append_decode_error(&mut out, DecodeError::NonCanonical(3))
+    push(out, '|')
+    agate::append_decode_error(&mut out, DecodeError::TrailingData(4))
+    push(out, '|')
+    agate::append_decode_error(&mut out, DecodeError::InvalidEscape(2147483647))
+    return std::bytes_eq_str(&out, "invalid byte at offset 12|invalid length: input ends at offset 1|invalid padding at offset 2|non-zero unused bits at offset 3|data after padding at offset 4|invalid percent escape at offset 2147483647")
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-width integers
+// ---------------------------------------------------------------------------
+
+fn test_append_u16() -> bool {
+    var out: bytes = seq_new()
+    agate::append_u16_be(&mut out, 4660)
+    agate::append_u16_le(&mut out, 4660)
+    agate::append_u16_be(&mut out, 65535)
+    agate::append_u16_le(&mut out, 0)
+    let want = hx("12343412ffff0000")
+    return std::bytes_eq(&out, &want)
+}
+
+// Only the low 16 bits are written, so signed values work and nothing traps.
+fn test_append_u16_takes_the_low_bits() -> bool {
+    var out: bytes = seq_new()
+    agate::append_u16_be(&mut out, -1)
+    agate::append_u16_be(&mut out, -32768)
+    agate::append_u16_le(&mut out, -2)
+    agate::append_u16_be(&mut out, 74565)
+    agate::append_u16_be(&mut out, 2147483647)
+    let want = hx("ffff8000feff2345ffff")
+    return std::bytes_eq(&out, &want)
+}
+
+fn test_append_u32() -> bool {
+    var out: bytes = seq_new()
+    agate::append_u32_be(&mut out, 305419896)
+    agate::append_u32_le(&mut out, 305419896)
+    agate::append_u32_be(&mut out, 4294967295)
+    agate::append_u32_le(&mut out, 2147483648)
+    let want = hx("1234567878563412ffffffff00000080")
+    return std::bytes_eq(&out, &want)
+}
+
+fn test_append_u32_takes_the_low_bits() -> bool {
+    var out: bytes = seq_new()
+    let minus_two: i32 = -2
+    agate::append_u32_be(&mut out, -1)
+    agate::append_u32_be(&mut out, minus_two as i64)
+    agate::append_u32_be(&mut out, 81985529216486895)
+    agate::append_u32_le(&mut out, i64_min())
+    let want = hx("fffffffffffffffe89abcdef00000000")
+    return std::bytes_eq(&out, &want)
+}
+
+fn test_append_u64() -> bool {
+    var out: bytes = seq_new()
+    agate::append_u64_be(&mut out, 81985529216486895)
+    agate::append_u64_le(&mut out, 81985529216486895)
+    agate::append_u64_be(&mut out, -1)
+    agate::append_u64_be(&mut out, i64_min())
+    agate::append_u64_le(&mut out, 9223372036854775807)
+    let want = hx("0123456789abcdefefcdab8967452301ffffffffffffffff8000000000000000ffffffffffffff7f")
+    return std::bytes_eq(&out, &want)
+}
+
+fn opt_i32(o: Option<i32>, want: i32) -> bool {
+    match o {
+        Some(v) => { return v == want }
+        None => { return false }
+    }
+}
+
+fn opt_i64(o: Option<i64>, want: i64) -> bool {
+    match o {
+        Some(v) => { return v == want }
+        None => { return false }
+    }
+}
+
+fn none_i32(o: Option<i32>) -> bool {
+    match o {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn none_i64(o: Option<i64>) -> bool {
+    match o {
+        Some(v) => { return false }
+        None => { return true }
+    }
+}
+
+fn test_read_u16() -> bool {
+    let src = hx("1234ff80")
+    return opt_i32(agate::read_u16_be(&src, 0), 4660) && opt_i32(agate::read_u16_le(&src, 0), 13330) &&
+        opt_i32(agate::read_u16_be(&src, 1), 13567) && opt_i32(agate::read_u16_be(&src, 2), 65408) &&
+        opt_i32(agate::read_u16_le(&src, 2), 33023)
+}
+
+fn test_read_i16() -> bool {
+    let src = hx("ffff8000ff7f0080")
+    return opt_i32(agate::read_i16_be(&src, 0), -1) && opt_i32(agate::read_i16_le(&src, 0), -1) &&
+        opt_i32(agate::read_i16_be(&src, 2), -32768) && opt_i32(agate::read_i16_le(&src, 2), 128) &&
+        opt_i32(agate::read_i16_le(&src, 4), 32767) && opt_i32(agate::read_i16_be(&src, 4), -129) &&
+        opt_i32(agate::read_i16_le(&src, 6), -32768)
+}
+
+fn test_read_u32() -> bool {
+    let src = hx("12345678ffffffff80")
+    return opt_i64(agate::read_u32_be(&src, 0), 305419896) && opt_i64(agate::read_u32_le(&src, 0), 2018915346) &&
+        opt_i64(agate::read_u32_be(&src, 4), 4294967295) && opt_i64(agate::read_u32_le(&src, 4), 4294967295) &&
+        opt_i64(agate::read_u32_le(&src, 5), 2164260863) && opt_i64(agate::read_u32_be(&src, 5), 4294967168)
+}
+
+fn test_read_i32() -> bool {
+    let src = hx("ffffffff800000007fffffff")
+    return opt_i32(agate::read_i32_be(&src, 0), -1) && opt_i32(agate::read_i32_le(&src, 0), -1) &&
+        opt_i32(agate::read_i32_be(&src, 4), -2147483647 - 1) && opt_i32(agate::read_i32_le(&src, 4), 128) &&
+        opt_i32(agate::read_i32_be(&src, 8), 2147483647) && opt_i32(agate::read_i32_le(&src, 8), -129)
+}
+
+fn test_read_u64() -> bool {
+    let src = hx("0123456789abcdefffffffffffffffff8000000000000000")
+    return opt_i64(agate::read_u64_be(&src, 0), 81985529216486895) &&
+        opt_i64(agate::read_u64_le(&src, 0), -1167088121787636991) &&
+        opt_i64(agate::read_u64_be(&src, 8), -1) && opt_i64(agate::read_u64_le(&src, 8), -1) &&
+        opt_i64(agate::read_u64_be(&src, 16), i64_min()) && opt_i64(agate::read_u64_le(&src, 16), 128)
+}
+
+// Every reader, one byte short, exactly enough, and at bad offsets.
+fn test_read_bounds() -> bool {
+    let src = hx("0102030405060708")
+    let empty: bytes = seq_new()
+    return none_i32(agate::read_u16_be(&src, 7)) && none_i32(agate::read_u16_le(&src, 7)) &&
+        none_i32(agate::read_i16_be(&src, 7)) && none_i32(agate::read_i16_le(&src, 7)) &&
+        opt_i32(agate::read_u16_be(&src, 6), 1800) &&
+        none_i64(agate::read_u32_be(&src, 5)) && none_i64(agate::read_u32_le(&src, 5)) &&
+        none_i32(agate::read_i32_be(&src, 5)) && none_i32(agate::read_i32_le(&src, 5)) &&
+        opt_i64(agate::read_u32_be(&src, 4), 84281096) &&
+        none_i64(agate::read_u64_be(&src, 1)) && none_i64(agate::read_u64_le(&src, 1)) &&
+        opt_i64(agate::read_u64_be(&src, 0), 72623859790382856) &&
+        none_i32(agate::read_u16_be(&src, 8)) && none_i64(agate::read_u32_be(&src, 8)) &&
+        none_i64(agate::read_u64_be(&src, 8)) &&
+        none_i32(agate::read_u16_be(&empty, 0)) && none_i64(agate::read_u32_le(&empty, 0)) &&
+        none_i64(agate::read_u64_le(&empty, 0))
+}
+
+fn test_read_rejects_negative_and_huge_offsets() -> bool {
+    let src = hx("0102030405060708")
+    return none_i32(agate::read_u16_be(&src, -1)) && none_i32(agate::read_i16_le(&src, -2)) &&
+        none_i64(agate::read_u32_be(&src, -1)) && none_i32(agate::read_i32_le(&src, -4)) &&
+        none_i64(agate::read_u64_be(&src, -1)) && none_i64(agate::read_u64_le(&src, -8)) &&
+        none_i32(agate::read_u16_le(&src, 2147483647)) && none_i64(agate::read_u32_le(&src, 2147483647)) &&
+        none_i64(agate::read_u64_be(&src, 2147483647)) && none_i64(agate::read_u64_le(&src, 2147483644)) &&
+        none_i64(agate::read_u64_be(&src, -2147483647 - 1))
+}
+
+fn test_fixed_width_round_trip() -> bool {
+    var values: [i64] = seq_new()
+    push(values, 0)
+    push(values, 1)
+    push(values, 255)
+    push(values, 256)
+    push(values, 65535)
+    push(values, 65536)
+    push(values, 2147483647)
+    push(values, 2147483648)
+    push(values, 4294967295)
+    push(values, 4294967296)
+    push(values, 9223372036854775807)
+    push(values, -1)
+    push(values, i64_min())
+    for v in values {
+        var out: bytes = seq_new()
+        agate::append_u64_be(&mut out, v)
+        agate::append_u64_le(&mut out, v)
+        agate::append_u32_be(&mut out, v)
+        agate::append_u32_le(&mut out, v)
+        agate::append_u16_be(&mut out, (v & 65535) as i32)
+        agate::append_u16_le(&mut out, (v & 65535) as i32)
+        if len(out) != 28 {
+            return false
+        }
+        if !opt_i64(agate::read_u64_be(&out, 0), v) || !opt_i64(agate::read_u64_le(&out, 8), v) ||
+            !opt_i64(agate::read_u32_be(&out, 16), v & 4294967295) ||
+            !opt_i64(agate::read_u32_le(&out, 20), v & 4294967295) ||
+            !opt_i32(agate::read_u16_be(&out, 24), (v & 65535) as i32) ||
+            !opt_i32(agate::read_u16_le(&out, 26), (v & 65535) as i32) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Varints
+// ---------------------------------------------------------------------------
+
+fn test_uvarint_one_byte() -> bool {
+    return uv(0, "00") && uv(1, "01") && uv(127, "7f")
+}
+
+fn test_uvarint_known_encodings() -> bool {
+    return uv(128, "8001") && uv(300, "ac02") && uv(16383, "ff7f") && uv(16384, "808001") &&
+        uv(624485, "e58e26") && uv(4294967295, "ffffffff0f")
+}
+
+fn test_uvarint_i64_extremes() -> bool {
+    return uv(9223372036854775807, "ffffffffffffffff7f") &&
+        uv(i64_min(), "80808080808080808001") &&
+        uv(-1, "ffffffffffffffffff01") &&
+        uv(-2, "feffffffffffffffff01")
+}
+
+// Each length boundary: 2^(7k) - 1 takes k bytes and 2^(7k) takes k + 1.
+fn test_uvarint_length_boundaries() -> bool {
+    var power: i64 = 1
+    for k in 1..10 {
+        power = power * 128
+        var below: bytes = seq_new()
+        var at: bytes = seq_new()
+        agate::append_uvarint(&mut below, power - 1)
+        agate::append_uvarint(&mut at, power)
+        if len(below) != k || len(at) != k + 1 {
+            return false
+        }
+        match agate::read_uvarint(&below, 0) {
+            Ok(v) => { if v.value != power - 1 || v.len != k { return false } }
+            Err(e) => { return false }
+        }
+        match agate::read_uvarint(&at, 0) {
+            Ok(v) => { if v.value != power || v.len != k + 1 { return false } }
+            Err(e) => { return false }
+        }
+    }
+    // After nine doublings by 128 the power is 2^63, the i64 minimum.
+    return power == i64_min()
+}
+
+fn test_svarint_zig_zag_mapping() -> bool {
+    return sv(0, "00") && sv(-1, "01") && sv(1, "02") && sv(-2, "03") && sv(2, "04") &&
+        sv(63, "7e") && sv(-64, "7f") && sv(64, "8001") && sv(-65, "8101") &&
+        sv(2147483647, "feffffff0f") && sv(-2147483648, "ffffffff0f")
+}
+
+fn test_svarint_i64_extremes() -> bool {
+    return sv(9223372036854775807, "feffffffffffffffff01") &&
+        sv(i64_min(), "ffffffffffffffffff01") &&
+        sv(9223372036854775806, "fcffffffffffffffff01") &&
+        sv(i64_min() + 1, "fdffffffffffffffff01")
+}
+
+fn test_svarint_round_trip_powers_of_two() -> bool {
+    var power: i64 = 1
+    for k in 0..63 {
+        var out: bytes = seq_new()
+        agate::append_svarint(&mut out, power)
+        agate::append_svarint(&mut out, -power)
+        agate::append_svarint(&mut out, power - 1)
+        var at = 0
+        match agate::read_svarint(&out, at) {
+            Ok(v) => { if v.value != power { return false } at += v.len }
+            Err(e) => { return false }
+        }
+        match agate::read_svarint(&out, at) {
+            Ok(v) => { if v.value != -power { return false } at += v.len }
+            Err(e) => { return false }
+        }
+        match agate::read_svarint(&out, at) {
+            Ok(v) => { if v.value != power - 1 || at + v.len != len(out) { return false } }
+            Err(e) => { return false }
+        }
+        power = power * 2
+    }
+    return true
+}
+
+fn test_uvarint_truncated() -> bool {
+    return uv_status("", 0) == 1 && uv_status("80", 0) == 1 && uv_status("ffff", 0) == 1 &&
+        uv_status("808080808080808080", 0) == 1 && uv_status("0180", 1) == 1
+}
+
+fn test_uvarint_bad_offsets_are_truncated() -> bool {
+    return uv_status("01", 1) == 1 && uv_status("01", 2) == 1 && uv_status("01", -1) == 1 &&
+        uv_status("01", 2147483647) == 1 && uv_status("01", -2147483647) == 1 && uv_status("", -1) == 1
+}
+
+// A value has one encoding: a final zero byte adds nothing and is rejected.
+fn test_uvarint_overlong() -> bool {
+    return uv_status("00", 0) == 0 && uv_status("8000", 0) == 2 && uv_status("ff00", 0) == 2 &&
+        uv_status("808000", 0) == 2 && uv_status("80808080808080808000", 0) == 2 &&
+        uv_status("ffffffffffffffffff00", 0) == 2
+}
+
+fn test_uvarint_overflow() -> bool {
+    return uv_status("ffffffffffffffffff01", 0) == 0 &&
+        uv_status("ffffffffffffffffff02", 0) == 3 &&
+        uv_status("ffffffffffffffffff7f", 0) == 3 &&
+        uv_status("80808080808080808002", 0) == 3 &&
+        uv_status("ffffffffffffffffff8101", 0) == 3 &&
+        uv_status("8080808080808080808000", 0) == 3 &&
+        uv_status("ffffffffffffffffffffffffffffffff", 0) == 3
+}
+
+// Reading starts at the offset, stops at the varint's end, and ignores what
+// follows.
+fn test_uvarint_sequence_with_offsets() -> bool {
+    var out: bytes = seq_new()
+    push(out, 255)
+    agate::append_uvarint(&mut out, 300)
+    agate::append_uvarint(&mut out, 0)
+    agate::append_uvarint(&mut out, -1)
+    push(out, 128)
+    var at = 1
+    match agate::read_uvarint(&out, at) {
+        Ok(v) => { if v.value != 300 || v.len != 2 { return false } at += v.len }
+        Err(e) => { return false }
+    }
+    match agate::read_uvarint(&out, at) {
+        Ok(v) => { if v.value != 0 || v.len != 1 { return false } at += v.len }
+        Err(e) => { return false }
+    }
+    match agate::read_uvarint(&out, at) {
+        Ok(v) => { if v.value != -1 || v.len != 10 { return false } at += v.len }
+        Err(e) => { return false }
+    }
+    return at == len(out) - 1 && uv_status("ac02ff", 0) == 0
+}
+
+fn test_svarint_errors() -> bool {
+    return sv_status("", 0) == 1 && sv_status("80", 0) == 1 && sv_status("01", 1) == 1 &&
+        sv_status("01", -1) == 1 && sv_status("8000", 0) == 2 &&
+        sv_status("ffffffffffffffffff02", 0) == 3 && sv_status("ffffffffffffffffff01", 0) == 0
+}
+
+// Slices work as inputs everywhere: decode from the middle of a buffer.
+fn test_slices_as_input() -> bool {
+    let src = std::bytes_from_str("xxZm9vxx666f6fxx%41xx")
+    var out: bytes = seq_new()
+    match agate::base64_decode(Base64::Standard, src[2:6], &mut out) {
+        Ok(n) => { }
+        Err(e) => { return false }
+    }
+    match agate::hex_decode(src[8:14], &mut out) {
+        Ok(n) => { }
+        Err(e) => { return false }
+    }
+    match agate::percent_decode(PercentSet::Component, src[16:19], &mut out) {
+        Ok(n) => { }
+        Err(e) => { return false }
+    }
+    agate::hex_encode(src[0:1], &mut out)
+    return std::bytes_eq_str(&out, "foofooA78")
+}
+
+// ---------------------------------------------------------------------------
+// Properties checked over many inputs
+// ---------------------------------------------------------------------------
+
+// Writes the `index`-th string of `length` symbols drawn from `symbols`.
+fn nth_string(symbols: &[u8], length: i32, index: i32, out: &mut bytes) {
+    var rest = index
+    for k in 0..length {
+        push(out, symbols[rest % len(symbols)])
+        rest = rest / len(symbols)
+    }
+}
+
+fn power(base: i32, exponent: i32) -> i32 {
+    var p = 1
+    for k in 0..exponent {
+        p = p * base
+    }
+    return p
+}
+
+// Every string of up to 6 symbols from a set with data symbols, padding and
+// white space: the strict decoder accepts exactly the strings that are the
+// encoding of what they decode to, and the lenient one exactly those that
+// are it once white space and padding are removed. Nothing traps.
+fn test_base64_exhaustive_short_inputs() -> bool {
+    let symbols = std::bytes_from_str("AQR/=\n")
+    var accepted = 0
+    for length in 0..7 {
+        for index in 0..power(len(symbols), length) {
+            var text: bytes = seq_new()
+            nth_string(&symbols, length, index, &mut text)
+            var dec: bytes = seq_new()
+            match agate::base64_decode(Base64::Standard, &text, &mut dec) {
+                Ok(n) => {
+                    var enc: bytes = seq_new()
+                    agate::base64_encode(Base64::Standard, &dec, &mut enc)
+                    if !std::bytes_eq(&enc, &text) {
+                        print(&text)
+                        return false
+                    }
+                    accepted += 1
+                }
+                Err(e) => {
+                    if len(dec) != 0 || agate::decode_error_offset(e) < 0 || agate::decode_error_offset(e) > length {
+                        return false
+                    }
+                }
+            }
+            var loose: bytes = seq_new()
+            match agate::base64_decode_lenient(Base64::Standard, &text, &mut loose) {
+                Ok(n) => {
+                    var enc: bytes = seq_new()
+                    agate::base64_encode(Base64::StandardNoPad, &loose, &mut enc)
+                    var bare: bytes = seq_new()
+                    for c in &text {
+                        if *c != '=' && *c != '\n' {
+                            push(bare, *c)
+                        }
+                    }
+                    if !std::bytes_eq(&enc, &bare) {
+                        print(&text)
+                        return false
+                    }
+                }
+                Err(e) => {
+                    if len(loose) != 0 {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    // Canonical strings over {A, Q, R, /}: 1 empty; 4 * 1 of "x?==" form
+    // (second symbol must be A or Q: 4 * 2); and so on. Only that some are
+    // accepted and most are not is asserted here.
+    return accepted > 100 && accepted < 5000
+}
+
+// The same for base32, with strings of up to 8 symbols.
+fn test_base32_exhaustive_short_inputs() -> bool {
+    let symbols = std::bytes_from_str("AQ7=a")
+    for length in 0..9 {
+        for index in 0..power(len(symbols), length) {
+            var text: bytes = seq_new()
+            nth_string(&symbols, length, index, &mut text)
+            var dec: bytes = seq_new()
+            match agate::base32_decode(Base32::Standard, &text, &mut dec) {
+                Ok(n) => {
+                    var enc: bytes = seq_new()
+                    agate::base32_encode(Base32::Standard, &dec, &mut enc)
+                    if !std::bytes_eq(&enc, &text) {
+                        print(&text)
+                        return false
+                    }
+                }
+                Err(e) => {
+                    if len(dec) != 0 || agate::decode_error_offset(e) < 0 || agate::decode_error_offset(e) > length {
+                        return false
+                    }
+                }
+            }
+            var loose: bytes = seq_new()
+            match agate::base32_decode_lenient(Base32::Standard, &text, &mut loose) {
+                Ok(n) => {
+                    var enc: bytes = seq_new()
+                    agate::base32_encode(Base32::StandardNoPad, &loose, &mut enc)
+                    var bare: bytes = seq_new()
+                    for c in &text {
+                        if *c == 'a' {
+                            push(bare, 'A')
+                        } else if *c != '=' {
+                            push(bare, *c)
+                        }
+                    }
+                    if !std::bytes_eq(&enc, &bare) {
+                        print(&text)
+                        return false
+                    }
+                }
+                Err(e) => {
+                    if len(loose) != 0 {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Every decoder on pseudo-random bytes: none traps, and a failure leaves the
+// output empty with an offset inside the input.
+fn test_decoders_survive_arbitrary_bytes() -> bool {
+    for round in 0..400 {
+        let src = fill(round % 67, round + 1)
+        let n = len(src)
+        for which in 0..14 {
+            var out: bytes = seq_new()
+            var r: Result<i32, DecodeError> = Result::Ok(0)
+            if which < 4 {
+                r = agate::base64_decode(b64_variant(which), &src, &mut out)
+            } else if which < 6 {
+                r = agate::base64_decode_lenient(b64_variant(which - 4), &src, &mut out)
+            } else if which < 10 {
+                r = agate::base32_decode(b32_variant(which - 6), &src, &mut out)
+            } else if which == 10 {
+                r = agate::base32_decode_ignore_case(Base32::Standard, &src, &mut out)
+            } else if which == 11 {
+                r = agate::base32_decode_lenient(Base32::Hex, &src, &mut out)
+            } else if which == 12 {
+                r = agate::hex_decode(&src, &mut out)
+            } else {
+                r = agate::percent_decode(PercentSet::Form, &src, &mut out)
+            }
+            match r {
+                Ok(count) => { if count != len(out) { return false } }
+                Err(e) => {
+                    let at = agate::decode_error_offset(e)
+                    if len(out) != 0 || at < 0 || at > n {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Every 1-byte and 2-byte input, and pseudo-random longer ones: a varint that
+// reads back re-encodes to exactly the bytes that were consumed.
+fn test_uvarint_accepts_only_what_it_writes() -> bool {
+    for round in 0..66536 {
+        var src: bytes = seq_new()
+        if round < 65536 {
+            push(src, (round / 256) as u8)
+            push(src, (round % 256) as u8)
+        } else {
+            src = fill(12, round)
+        }
+        for signed in 0..2 {
+            var enc: bytes = seq_new()
+            var used = 0
+            if signed == 0 {
+                match agate::read_uvarint(&src, 0) {
+                    Ok(v) => {
+                        agate::append_uvarint(&mut enc, v.value)
+                        used = v.len
+                    }
+                    Err(e) => { }
+                }
+            } else {
+                match agate::read_svarint(&src, 0) {
+                    Ok(v) => {
+                        agate::append_svarint(&mut enc, v.value)
+                        used = v.len
+                    }
+                    Err(e) => { }
+                }
+            }
+            if used > 0 && !std::bytes_eq(&enc, src[0:used]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// There is no streaming decoder, but strict input cut at a group boundary
+// decodes piece by piece into one buffer.
+fn test_decode_in_pieces_at_group_boundaries() -> bool {
+    let b64 = std::bytes_from_str("Zm9vYmFyIQ==")
+    let b32 = std::bytes_from_str("MZXW6YTBOI======")
+    var out: bytes = seq_new()
+    var total = 0
+    match agate::base64_decode(Base64::Standard, b64[0:4], &mut out) {
+        Ok(n) => { total += n }
+        Err(e) => { return false }
+    }
+    match agate::base64_decode(Base64::Standard, b64[4:], &mut out) {
+        Ok(n) => { total += n }
+        Err(e) => { return false }
+    }
+    match agate::base32_decode(Base32::Standard, b32[0:8], &mut out) {
+        Ok(n) => { total += n }
+        Err(e) => { return false }
+    }
+    match agate::base32_decode(Base32::Standard, b32[8:], &mut out) {
+        Ok(n) => { total += n }
+        Err(e) => { return false }
+    }
+    return total == 13 && std::bytes_eq_str(&out, "foobar!foobar")
+}

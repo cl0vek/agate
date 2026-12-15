@@ -1,0 +1,191 @@
+// codec: encode or decode a file or standard input, writing standard output.
+//
+//     codec [-d] FORMAT [FILE]
+//
+// FORMAT is one of base64, base64url, base32, base32hex, hex or url. Without
+// FILE, or with `-`, standard input is read. `-d` decodes.
+//
+// Encoding writes what the usual tools write: base64 and base32 in lines of
+// 76 characters like coreutils `base64` and `base32`, hex in lower case on one
+// line, and `url` as an RFC 3986 percent-encoded component on one line.
+// Decoding skips white space (base64, base32: `base64_decode_lenient`; hex:
+// between runs of digits; url: a final line break only), so each format
+// decodes its own output and that of `base64`, `base32` and `xxd -p`.
+//
+// Exit status: 0 on success, 1 when the input cannot be read or decoded (the
+// message names the byte offset), 2 for a usage error.
+
+use std::Result
+use agate::Base64
+use agate::Base32
+use agate::PercentSet
+use agate::DecodeError
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: codec [-d] base64|base64url|base32|base32hex|hex|url [FILE]\n")
+    return 2
+}
+
+// The format's number, or -1.
+fn format_of(name: &[u8]) -> i32 {
+    if std::bytes_eq_str(name, "base64") { return 0 }
+    if std::bytes_eq_str(name, "base64url") { return 1 }
+    if std::bytes_eq_str(name, "base32") { return 2 }
+    if std::bytes_eq_str(name, "base32hex") { return 3 }
+    if std::bytes_eq_str(name, "hex") { return 4 }
+    if std::bytes_eq_str(name, "url") { return 5 }
+    return -1
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || (c >= 9 && c <= 13)
+}
+
+fn encode(format: i32, data: &[u8], out: &mut bytes) {
+    if format == 0 {
+        agate::base64_encode_lines(Base64::Standard, data, 76, false, out)
+    } else if format == 1 {
+        agate::base64_encode_lines(Base64::UrlSafe, data, 76, false, out)
+    } else if format == 2 {
+        agate::base32_encode_lines(Base32::Standard, data, 76, false, out)
+    } else if format == 3 {
+        agate::base32_encode_lines(Base32::Hex, data, 76, false, out)
+    } else if format == 4 {
+        agate::hex_encode(data, out)
+        push(out, '\n')
+    } else {
+        agate::percent_encode(PercentSet::Component, data, out)
+        push(out, '\n')
+    }
+}
+
+fn shifted(e: DecodeError, by: i32) -> DecodeError {
+    match e {
+        InvalidByte(at) => { return DecodeError::InvalidByte(at + by) }
+        InvalidLength(at) => { return DecodeError::InvalidLength(at + by) }
+        InvalidPadding(at) => { return DecodeError::InvalidPadding(at + by) }
+        NonCanonical(at) => { return DecodeError::NonCanonical(at + by) }
+        TrailingData(at) => { return DecodeError::TrailingData(at + by) }
+        InvalidEscape(at) => { return DecodeError::InvalidEscape(at + by) }
+    }
+}
+
+// Hex with white space between runs of digits, as `xxd -p` writes it. Each
+// run is decoded from a slice of the input, and an error's offset is moved
+// back to where the run starts so that it still names a byte of the input.
+fn decode_hex_runs(data: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let n = len(data)
+    var total = 0
+    var i = 0
+    while i < n {
+        if is_space(data[i]) {
+            i += 1
+            continue
+        }
+        var end = i
+        while end < n && !is_space(data[end]) {
+            end += 1
+        }
+        match agate::hex_decode(data[i:end], out) {
+            Ok(count) => { total += count }
+            Err(e) => { return Result::Err(shifted(e, i)) }
+        }
+        i = end
+    }
+    return Result::Ok(total)
+}
+
+fn decode(format: i32, data: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    if format == 0 {
+        return agate::base64_decode_lenient(Base64::Standard, data, out)
+    }
+    if format == 1 {
+        return agate::base64_decode_lenient(Base64::UrlSafe, data, out)
+    }
+    if format == 2 {
+        return agate::base32_decode_lenient(Base32::Standard, data, out)
+    }
+    if format == 3 {
+        return agate::base32_decode_lenient(Base32::Hex, data, out)
+    }
+    if format == 4 {
+        return decode_hex_runs(data, out)
+    }
+    var end = len(data)
+    if end > 0 && data[end - 1] == '\n' {
+        end -= 1
+    }
+    if end > 0 && data[end - 1] == '\r' {
+        end -= 1
+    }
+    return agate::percent_decode(PercentSet::Component, data[0:end], out)
+}
+
+fn read_input(path: &bytes, data: &mut bytes) -> bool {
+    if len(path) == 0 || std::bytes_eq_str(path, "-") {
+        match fs::read_stdin(data) {
+            Ok(n) => { return true }
+            Err(e) => { return false }
+        }
+    }
+    match fs::read_all_bytes(path) {
+        Ok(content) => {
+            std::append_bytes(data, &content)
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn main() -> i32 {
+    var decoding = false
+    var format = -1
+    var path: bytes = seq_new()
+    var positional = 0
+    for i in 1..args::count() {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        if std::bytes_eq_str(&arg, "-d") {
+            decoding = true
+        } else if positional == 0 {
+            format = format_of(&arg)
+            positional = 1
+        } else if positional == 1 {
+            path = arg
+            positional = 2
+        } else {
+            return usage()
+        }
+    }
+    if format < 0 {
+        return usage()
+    }
+
+    var data: bytes = seq_new()
+    if !read_input(&path, &mut data) {
+        let w = fs::write_str(2, "codec: cannot read the input\n")
+        return 1
+    }
+
+    var out: bytes = seq_new()
+    if decoding {
+        match decode(format, &data, &mut out) {
+            Ok(n) => { }
+            Err(e) => {
+                var msg: bytes = seq_new()
+                std::append_str(&mut msg, "codec: ")
+                agate::append_decode_error(&mut msg, e)
+                push(msg, '\n')
+                let w = fs::write_all(2, &msg)
+                return 1
+            }
+        }
+    } else {
+        encode(format, &data, &mut out)
+    }
+    if !fs::write_all(1, &out) {
+        let w = fs::write_str(2, "codec: cannot write the output\n")
+        return 1
+    }
+    return 0
+}

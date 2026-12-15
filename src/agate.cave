@@ -1,0 +1,997 @@
+// Agate — binary-to-text encodings and byte-order helpers for Cave.
+//
+// Five small families, all with the same shape: the input is a read-only
+// byte slice (`&[u8]`), the output is appended to a caller-owned buffer
+// (`out: &mut bytes`), and a decoder returns `Result<i32, DecodeError>`: the
+// number of bytes it appended, or the kind of the first problem and its byte
+// offset in the input.
+//
+//   - Base64 (RFC 4648 sections 4 and 5): `base64_encode`, `base64_decode`, ...
+//   - Base32 (RFC 4648 sections 6 and 7): `base32_encode`, `base32_decode`, ...
+//   - Hex (RFC 4648 section 8): `hex_encode`, `hex_decode`, ...
+//   - Percent-encoding (RFC 3986 section 2.1): `percent_encode`, `percent_decode`
+//   - Integers in bytes: `append_u32_be`, `read_u32_be`, ..., and LEB128
+//     varints: `append_uvarint`, `read_uvarint`, `append_svarint`,
+//     `read_svarint`.
+//
+// Rules that hold for every function here:
+//   - No input makes a function trap. Bad input is an `Err`, a `None`, or is
+//     documented as accepted.
+//   - Time is linear in the input, and nothing is allocated except the growth
+//     of `out`.
+//   - An encoder only appends. A decoder that fails leaves `out` exactly as
+//     long as it was: the bytes it had appended are removed again.
+//   - Offsets and lengths are `i32`, as `len` is. Cave cannot represent a
+//     buffer longer than 2147483647 bytes, so do not encode an input whose
+//     encoding would be longer than that (see `base64_encoded_len`).
+//
+// Cave has no unsigned 16, 32 or 64-bit integer type. This module represents
+//   - an unsigned 16-bit value as an `i32` in 0..65535,
+//   - an unsigned 32-bit value as an `i64` in 0..4294967295,
+//   - an unsigned 64-bit value as the `i64` with the same 64 bits (so values
+//     from 2^63 up read as negative numbers).
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Why a decoder rejected its input. Every variant carries the byte offset in the input of the first problem.
+///   - `InvalidByte(at)`: the byte at `at` is not in the alphabet (or is not
+///     a hex digit);
+///   - `InvalidLength(at)`: the data symbols stop at `at` (the end of the
+///     input, or a `=`) with a count that cannot encode whole bytes, such as
+///     one base64 symbol or an odd number of hex digits;
+///   - `InvalidPadding(at)`: a `=` at `at` that should not be there, or
+///     padding that should start or continue at `at` and does not;
+///   - `NonCanonical(at)`: the last data symbol, at `at`, has unused low
+///     bits that are not zero;
+///   - `TrailingData(at)`: the byte at `at` follows the padding;
+///   - `InvalidEscape(at)`: the `%` at `at` is not followed by two hex
+///     digits.
+pub enum DecodeError {
+    InvalidByte(i32),
+    InvalidLength(i32),
+    InvalidPadding(i32),
+    NonCanonical(i32),
+    TrailingData(i32),
+    InvalidEscape(i32),
+}
+
+/// A base64 variant: the alphabet and whether the output is padded with `=`.
+///   - `Standard`: `A-Z a-z 0-9 + /`, padded (RFC 4648 section 4);
+///   - `StandardNoPad`: the same alphabet, no padding;
+///   - `UrlSafe`: `A-Z a-z 0-9 - _`, padded (RFC 4648 section 5);
+///   - `UrlSafeNoPad`: the same alphabet, no padding (as in JWTs).
+pub enum Base64 {
+    Standard,
+    StandardNoPad,
+    UrlSafe,
+    UrlSafeNoPad,
+}
+
+/// A base32 variant: the alphabet and whether the output is padded with `=`.
+///   - `Standard`: `A-Z 2-7`, padded (RFC 4648 section 6);
+///   - `StandardNoPad`: the same alphabet, no padding;
+///   - `Hex`: `0-9 A-V`, padded ("base32hex", RFC 4648 section 7);
+///   - `HexNoPad`: the same alphabet, no padding.
+pub enum Base32 {
+    Standard,
+    StandardNoPad,
+    Hex,
+    HexNoPad,
+}
+
+/// Which bytes percent-encoding leaves as they are.
+///   - `Component`: only the RFC 3986 unreserved bytes `A-Z a-z 0-9 - . _ ~`.
+///     For one path segment, query key or value.
+///   - `Path`: those, and `/`, the sub-delimiters `! $ & ' ( ) * + , ; =`,
+///     `:` and `@`. For a whole path whose `/` separators must survive.
+///   - `Form`: `application/x-www-form-urlencoded` as browsers write it:
+///     `A-Z a-z 0-9 * - . _` stay, a space becomes `+`, and everything else
+///     (including `~`) is percent-encoded. Decoding with `Form` turns `+`
+///     back into a space.
+pub enum PercentSet {
+    Component,
+    Path,
+    Form,
+}
+
+/// Why a varint could not be read.
+///   - `Truncated`: the input ends before the varint does (also when the
+///     offset is outside the input);
+///   - `Overlong`: the varint has more bytes than its value needs (its last
+///     byte is zero, as in `80 00`);
+///   - `Overflow`: the value does not fit in 64 bits.
+pub enum VarintError {
+    Truncated,
+    Overlong,
+    Overflow,
+}
+
+/// A varint that was read: its value and the number of input bytes it occupied (1 to 10).
+pub struct Varint {
+    value: i64,
+    len: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// The byte offset a `DecodeError` carries, whatever its kind. Constant time.
+pub fn decode_error_offset(e: DecodeError) -> i32 {
+    match e {
+        InvalidByte(at) => { return at }
+        InvalidLength(at) => { return at }
+        InvalidPadding(at) => { return at }
+        NonCanonical(at) => { return at }
+        TrailingData(at) => { return at }
+        InvalidEscape(at) => { return at }
+    }
+}
+
+/// Appends a one-line English description of `e` to `out`, such as `invalid byte at offset 12`, without a newline.
+pub fn append_decode_error(out: &mut bytes, e: DecodeError) {
+    match e {
+        InvalidByte(at) => { std::append_str(out, "invalid byte") }
+        InvalidLength(at) => { std::append_str(out, "invalid length: input ends") }
+        InvalidPadding(at) => { std::append_str(out, "invalid padding") }
+        NonCanonical(at) => { std::append_str(out, "non-zero unused bits") }
+        TrailingData(at) => { std::append_str(out, "data after padding") }
+        InvalidEscape(at) => { std::append_str(out, "invalid percent escape") }
+    }
+    std::append_str(out, " at offset ")
+    std::append_i64_decimal(out, decode_error_offset(e) as i64)
+}
+
+// Removes what a failed decoder appended: shortens `out` to `length` bytes.
+fn truncate(out: &mut bytes, length: i32) {
+    while len(out) > length {
+        let dropped = pop(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The shared base64/base32 engine
+//
+// An alphabet is a private number: 0 base64, 1 base64url, 2 base32,
+// 3 base32hex. Base64 symbols carry 6 bits and come in groups of 4 (3 bytes);
+// base32 symbols carry 5 bits and come in groups of 8 (5 bytes).
+// ---------------------------------------------------------------------------
+
+fn alphabet_base64() -> i32 { return 0 }
+fn alphabet_base64url() -> i32 { return 1 }
+fn alphabet_base32() -> i32 { return 2 }
+fn alphabet_base32hex() -> i32 { return 3 }
+
+// How a decoder treats `=`.
+fn pad_forbidden() -> i32 { return 0 }
+fn pad_required() -> i32 { return 1 }
+fn pad_optional() -> i32 { return 2 }
+
+fn is_base32(alphabet: i32) -> bool {
+    return alphabet >= 2
+}
+
+// The symbol for `value`, which is below 64 (base64) or 32 (base32).
+fn symbol(alphabet: i32, value: i32) -> u8 {
+    if alphabet == alphabet_base32() {
+        if value < 26 {
+            return (value + 'A') as u8
+        }
+        return (value - 26 + '2') as u8
+    }
+    if alphabet == alphabet_base32hex() {
+        if value < 10 {
+            return (value + '0') as u8
+        }
+        return (value - 10 + 'A') as u8
+    }
+    if value < 26 {
+        return (value + 'A') as u8
+    }
+    if value < 52 {
+        return (value - 26 + 'a') as u8
+    }
+    if value < 62 {
+        return (value - 52 + '0') as u8
+    }
+    if alphabet == alphabet_base64() {
+        if value == 62 {
+            return '+'
+        }
+        return '/'
+    }
+    if value == 62 {
+        return '-'
+    }
+    return '_'
+}
+
+// The value of symbol `c`, or -1 when `c` is not in the alphabet. With
+// `fold_case`, a lower-case letter counts as its upper-case form (only
+// meaningful for the base32 alphabets, which have one case).
+fn symbol_value(alphabet: i32, c: u8, fold_case: bool) -> i32 {
+    var ch = c as i32
+    if is_base32(alphabet) {
+        if fold_case && ch >= 'a' && ch <= 'z' {
+            ch = ch - 32
+        }
+        if alphabet == alphabet_base32() {
+            if ch >= 'A' && ch <= 'Z' {
+                return ch - 'A'
+            }
+            if ch >= '2' && ch <= '7' {
+                return ch - '2' + 26
+            }
+            return -1
+        }
+        if ch >= '0' && ch <= '9' {
+            return ch - '0'
+        }
+        if ch >= 'A' && ch <= 'V' {
+            return ch - 'A' + 10
+        }
+        return -1
+    }
+    if ch >= 'A' && ch <= 'Z' {
+        return ch - 'A'
+    }
+    if ch >= 'a' && ch <= 'z' {
+        return ch - 'a' + 26
+    }
+    if ch >= '0' && ch <= '9' {
+        return ch - '0' + 52
+    }
+    if alphabet == alphabet_base64() {
+        if ch == '+' {
+            return 62
+        }
+        if ch == '/' {
+            return 63
+        }
+        return -1
+    }
+    if ch == '-' {
+        return 62
+    }
+    if ch == '_' {
+        return 63
+    }
+    return -1
+}
+
+// ASCII white space: space, tab, line feed, vertical tab, form feed, carriage
+// return.
+fn is_space(c: u8) -> bool {
+    return c == ' ' || (c >= 9 && c <= 13)
+}
+
+fn end_line(out: &mut bytes, crlf: bool) {
+    if crlf {
+        push(out, '\r')
+    }
+    push(out, '\n')
+}
+
+// Appends one output character. `column` is the number of characters already
+// on the current line; the new column is returned. With `width` > 0 a line
+// that reaches `width` characters is ended.
+fn put(out: &mut bytes, c: u8, column: i32, width: i32, crlf: bool) -> i32 {
+    push(out, c)
+    if width <= 0 {
+        return 0
+    }
+    if column + 1 < width {
+        return column + 1
+    }
+    end_line(out, crlf)
+    return 0
+}
+
+fn encode_radix(alphabet: i32, pad: bool, src: &[u8], width: i32, crlf: bool, out: &mut bytes) {
+    var bits = 6
+    var group = 4
+    if is_base32(alphabet) {
+        bits = 5
+        group = 8
+    }
+    let mask = (1 << bits) - 1
+    var acc = 0         // the low `pending` bits are input not yet written
+    var pending = 0     // always below `bits` between input bytes
+    var in_group = 0    // symbols written in the current group
+    var column = 0
+    for b in src {
+        acc = ((acc << 8) | (b as i32)) & 8191
+        pending += 8
+        while pending >= bits {
+            pending -= bits
+            column = put(out, symbol(alphabet, (acc >> pending) & mask), column, width, crlf)
+            in_group = (in_group + 1) % group
+        }
+    }
+    if pending > 0 {
+        column = put(out, symbol(alphabet, (acc << (bits - pending)) & mask), column, width, crlf)
+        in_group += 1
+    }
+    if pad {
+        while in_group % group != 0 {
+            column = put(out, '=', column, width, crlf)
+            in_group += 1
+        }
+    }
+    if column > 0 {
+        end_line(out, crlf)
+    }
+}
+
+fn decode_radix(alphabet: i32, pad: i32, skip_space: bool, fold_case: bool, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    var bits = 6
+    var group = 4
+    if is_base32(alphabet) {
+        bits = 5
+        group = 8
+    }
+    var acc = 0         // the low `pending` bits are symbol bits not yet written
+    var pending = 0     // always below 8 between symbols
+    var in_group = 0    // data symbols seen in the current group
+    var last = 0        // offset of the last data symbol
+    var padding = 0     // `=` seen
+    var padding_due = 0 // `=` that complete the group
+    var written = 0
+    let n = len(src)
+    for i in 0..n {
+        let c = src[i]
+        if skip_space && is_space(c) {
+            continue
+        }
+        if padding > 0 {
+            if c != '=' {
+                return Result::Err(DecodeError::TrailingData(i))
+            }
+            if padding == padding_due {
+                return Result::Err(DecodeError::InvalidPadding(i))
+            }
+            padding += 1
+            continue
+        }
+        if c == '=' {
+            if in_group == 0 {
+                return Result::Err(DecodeError::InvalidPadding(i))
+            }
+            if pending >= bits {
+                return Result::Err(DecodeError::InvalidLength(i))
+            }
+            if acc != 0 {
+                return Result::Err(DecodeError::NonCanonical(last))
+            }
+            if pad == pad_forbidden() {
+                return Result::Err(DecodeError::InvalidPadding(i))
+            }
+            padding = 1
+            padding_due = group - in_group
+            continue
+        }
+        let value = symbol_value(alphabet, c, fold_case)
+        if value < 0 {
+            return Result::Err(DecodeError::InvalidByte(i))
+        }
+        acc = (acc << bits) | value
+        pending += bits
+        if pending >= 8 {
+            pending -= 8
+            push(out, (acc >> pending) as u8)
+            acc = acc & ((1 << pending) - 1)
+            written += 1
+        }
+        in_group = (in_group + 1) % group
+        last = i
+    }
+    if padding > 0 {
+        if padding < padding_due {
+            return Result::Err(DecodeError::InvalidPadding(n))
+        }
+        return Result::Ok(written)
+    }
+    if in_group == 0 {
+        return Result::Ok(written)
+    }
+    // A partial final group. The bits left over must be fewer than one
+    // symbol's worth (or a whole symbol was wasted) and must be zero.
+    if pending >= bits {
+        return Result::Err(DecodeError::InvalidLength(n))
+    }
+    if acc != 0 {
+        return Result::Err(DecodeError::NonCanonical(last))
+    }
+    if pad == pad_required() {
+        return Result::Err(DecodeError::InvalidPadding(n))
+    }
+    return Result::Ok(written)
+}
+
+// Runs `decode_radix` and undoes its output when it fails.
+fn decode_checked(alphabet: i32, pad: i32, skip_space: bool, fold_case: bool, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let start = len(out)
+    match decode_radix(alphabet, pad, skip_space, fold_case, src, out) {
+        Ok(written) => { return Result::Ok(written) }
+        Err(e) => {
+            truncate(out, start)
+            return Result::Err(e)
+        }
+    }
+}
+
+fn base64_alphabet(variant: Base64) -> i32 {
+    match variant {
+        Standard => { return alphabet_base64() }
+        StandardNoPad => { return alphabet_base64() }
+        UrlSafe => { return alphabet_base64url() }
+        UrlSafeNoPad => { return alphabet_base64url() }
+    }
+}
+
+fn base64_pads(variant: Base64) -> bool {
+    match variant {
+        Standard => { return true }
+        StandardNoPad => { return false }
+        UrlSafe => { return true }
+        UrlSafeNoPad => { return false }
+    }
+}
+
+fn base32_alphabet(variant: Base32) -> i32 {
+    match variant {
+        Standard => { return alphabet_base32() }
+        StandardNoPad => { return alphabet_base32() }
+        Hex => { return alphabet_base32hex() }
+        HexNoPad => { return alphabet_base32hex() }
+    }
+}
+
+fn base32_pads(variant: Base32) -> bool {
+    match variant {
+        Standard => { return true }
+        StandardNoPad => { return false }
+        Hex => { return true }
+        HexNoPad => { return false }
+    }
+}
+
+fn pad_rule(pads: bool) -> i32 {
+    if pads {
+        return pad_required()
+    }
+    return pad_forbidden()
+}
+
+// ---------------------------------------------------------------------------
+// Base64
+// ---------------------------------------------------------------------------
+
+/// Appends the base64 encoding of `src` to `out` on one line, with no line breaks. Empty input appends nothing.
+pub fn base64_encode(variant: Base64, src: &[u8], out: &mut bytes) {
+    encode_radix(base64_alphabet(variant), base64_pads(variant), src, 0, false, out)
+}
+
+/// Like `base64_encode`, but in lines of `width` characters, each ended by CR LF (`crlf` true) or LF.
+/// Every line is ended, the last one too; empty input appends nothing.
+/// Padding counts towards a line. MIME (RFC 2045) is `width` 76 with
+/// `crlf` true; PEM (RFC 7468) is `width` 64 with `crlf` false. A `width`
+/// below 1 means no line breaks at all, exactly as `base64_encode`.
+pub fn base64_encode_lines(variant: Base64, src: &[u8], width: i32, crlf: bool, out: &mut bytes) {
+    encode_radix(base64_alphabet(variant), base64_pads(variant), src, width, crlf, out)
+}
+
+/// Decodes base64 strictly, appending the bytes to `out`; returns how many were appended.
+/// The whole of `src` must be exactly what `base64_encode` writes for
+/// `variant`. Rejected, with the offset of the first problem: a byte
+/// outside the variant's alphabet, white space included (`InvalidByte`); a
+/// single leftover symbol (`InvalidLength`); non-zero unused bits in the
+/// last symbol (`NonCanonical`); for a padded variant, missing, short or
+/// excess `=` (`InvalidPadding`) and anything after the padding
+/// (`TrailingData`); for an unpadded variant, any `=` (`InvalidPadding`).
+/// Empty input is `Ok(0)`. On `Err`, `out` is unchanged.
+pub fn base64_decode(variant: Base64, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    return decode_checked(base64_alphabet(variant), pad_rule(base64_pads(variant)), false, false, src, out)
+}
+
+/// Decodes base64 leniently, for MIME and PEM bodies: ASCII white space anywhere is skipped and padding is optional.
+/// White space is space, tab, LF, VT, FF and CR. The padding may be left
+/// out whatever `variant` says, but if any `=` is present the padding must
+/// be complete, and only white space may follow it. Everything else is as
+/// strict as `base64_decode`: only `variant`'s alphabet is accepted, and
+/// non-zero unused bits are rejected. Offsets count bytes of `src`, white
+/// space included. On `Err`, `out` is unchanged.
+pub fn base64_decode_lenient(variant: Base64, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    return decode_checked(base64_alphabet(variant), pad_optional(), true, false, src, out)
+}
+
+/// The exact number of bytes `base64_encode` appends for an input of `n` bytes. A negative `n` counts as 0.
+/// The result is an `i64` because it exceeds the `i32` range for `n` above
+/// 1610612733; such an input cannot be encoded into one buffer. Line
+/// breaks from `base64_encode_lines` are not counted.
+pub fn base64_encoded_len(variant: Base64, n: i32) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let count = n as i64
+    if base64_pads(variant) {
+        return (count + 2) / 3 * 4
+    }
+    return (count * 4 + 2) / 3
+}
+
+/// An upper bound on the bytes any base64 decoder here appends for an input of `n` bytes. A negative `n` counts as 0.
+/// It is exact for unpadded input without white space, and at most 2 too
+/// many for padded input.
+pub fn base64_decoded_len_max(n: i32) -> i32 {
+    if n <= 0 {
+        return 0
+    }
+    return n / 4 * 3 + n % 4 * 3 / 4
+}
+
+// ---------------------------------------------------------------------------
+// Base32
+// ---------------------------------------------------------------------------
+
+/// Appends the base32 encoding of `src` to `out` on one line, in upper case. Empty input appends nothing.
+pub fn base32_encode(variant: Base32, src: &[u8], out: &mut bytes) {
+    encode_radix(base32_alphabet(variant), base32_pads(variant), src, 0, false, out)
+}
+
+/// Like `base32_encode`, but in lines of `width` characters, each ended by CR LF (`crlf` true) or LF.
+/// Every line is ended, the last one too; empty input appends nothing. A
+/// `width` below 1 means no line breaks at all.
+pub fn base32_encode_lines(variant: Base32, src: &[u8], width: i32, crlf: bool, out: &mut bytes) {
+    encode_radix(base32_alphabet(variant), base32_pads(variant), src, width, crlf, out)
+}
+
+/// Decodes base32 strictly, appending the bytes to `out`; returns how many were appended.
+/// The whole of `src` must be exactly what `base32_encode` writes for
+/// `variant`, so lower-case letters are rejected. Rejected, with the offset
+/// of the first problem: a byte outside the alphabet (`InvalidByte`); a
+/// final group of 1, 3 or 6 symbols (`InvalidLength`); non-zero unused bits
+/// in the last symbol (`NonCanonical`); for a padded variant, missing,
+/// short or excess `=` (`InvalidPadding`) and anything after the padding
+/// (`TrailingData`); for an unpadded variant, any `=` (`InvalidPadding`).
+/// Empty input is `Ok(0)`. On `Err`, `out` is unchanged.
+pub fn base32_decode(variant: Base32, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    return decode_checked(base32_alphabet(variant), pad_rule(base32_pads(variant)), false, false, src, out)
+}
+
+/// Exactly `base32_decode`, except that a lower-case letter is accepted as its upper-case form.
+pub fn base32_decode_ignore_case(variant: Base32, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    return decode_checked(base32_alphabet(variant), pad_rule(base32_pads(variant)), false, true, src, out)
+}
+
+/// Decodes base32 leniently: letters in either case, ASCII white space skipped, padding optional.
+/// For keys typed or pasted by people. The padding may be left out
+/// whatever `variant` says, but if any `=` is present the padding must be
+/// complete, and only white space may follow it. Bytes outside `variant`'s
+/// alphabet, impossible lengths and non-zero unused bits are still
+/// rejected. Offsets count bytes of `src`, white space included. On `Err`,
+/// `out` is unchanged.
+pub fn base32_decode_lenient(variant: Base32, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    return decode_checked(base32_alphabet(variant), pad_optional(), true, true, src, out)
+}
+
+/// The exact number of bytes `base32_encode` appends for an input of `n` bytes. A negative `n` counts as 0.
+/// The result is an `i64` because it exceeds the `i32` range for `n` above
+/// 1342177275. Line breaks from `base32_encode_lines` are not counted.
+pub fn base32_encoded_len(variant: Base32, n: i32) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let count = n as i64
+    if base32_pads(variant) {
+        return (count + 4) / 5 * 8
+    }
+    return (count * 8 + 4) / 5
+}
+
+/// An upper bound on the bytes any base32 decoder here appends for an input of `n` bytes. A negative `n` counts as 0.
+/// It is exact for unpadded input without white space, and at most 4 too
+/// many for padded input.
+pub fn base32_decoded_len_max(n: i32) -> i32 {
+    if n <= 0 {
+        return 0
+    }
+    return n / 8 * 5 + n % 8 * 5 / 8
+}
+
+// ---------------------------------------------------------------------------
+// Hex
+// ---------------------------------------------------------------------------
+
+fn hex_digit(value: i32, upper: bool) -> u8 {
+    if value < 10 {
+        return (value + '0') as u8
+    }
+    if upper {
+        return (value - 10 + 'A') as u8
+    }
+    return (value - 10 + 'a') as u8
+}
+
+// The value of hex digit `c` in either case, or -1.
+fn hex_value(c: u8) -> i32 {
+    let ch = c as i32
+    if ch >= '0' && ch <= '9' {
+        return ch - '0'
+    }
+    if ch >= 'a' && ch <= 'f' {
+        return ch - 'a' + 10
+    }
+    if ch >= 'A' && ch <= 'F' {
+        return ch - 'A' + 10
+    }
+    return -1
+}
+
+fn hex_encode_case(src: &[u8], upper: bool, out: &mut bytes) {
+    for b in src {
+        push(out, hex_digit((b >> 4) as i32, upper))
+        push(out, hex_digit((b & 15) as i32, upper))
+    }
+}
+
+/// Appends two lower-case hex digits per byte of `src` to `out`.
+pub fn hex_encode(src: &[u8], out: &mut bytes) {
+    hex_encode_case(src, false, out)
+}
+
+/// Appends two upper-case hex digits per byte of `src` to `out` (the "base16" of RFC 4648 section 8).
+pub fn hex_encode_upper(src: &[u8], out: &mut bytes) {
+    hex_encode_case(src, true, out)
+}
+
+fn hex_decode_into(src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let n = len(src)
+    var high = -1
+    for i in 0..n {
+        let value = hex_value(src[i])
+        if value < 0 {
+            return Result::Err(DecodeError::InvalidByte(i))
+        }
+        if high < 0 {
+            high = value
+        } else {
+            push(out, (high * 16 + value) as u8)
+            high = -1
+        }
+    }
+    if high >= 0 {
+        return Result::Err(DecodeError::InvalidLength(n))
+    }
+    return Result::Ok(n / 2)
+}
+
+/// Decodes pairs of hex digits, in either case and mixed freely, appending the bytes to `out`; returns how many were appended.
+/// Anything that is not a hex digit, white space and a `0x` prefix
+/// included, is `InvalidByte` with its offset. An odd number of digits is
+/// `InvalidLength` with the length of `src`. The first problem by offset is
+/// the one reported. Empty input is `Ok(0)`. On `Err`, `out` is unchanged.
+pub fn hex_decode(src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let start = len(out)
+    match hex_decode_into(src, out) {
+        Ok(written) => { return Result::Ok(written) }
+        Err(e) => {
+            truncate(out, start)
+            return Result::Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoding
+// ---------------------------------------------------------------------------
+
+fn is_alphanumeric(c: u8) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+// Whether `set` leaves `c` as it is.
+fn percent_keeps(set: PercentSet, c: u8) -> bool {
+    if is_alphanumeric(c) || c == '-' || c == '.' || c == '_' {
+        return true
+    }
+    match set {
+        Component => { return c == '~' }
+        Path => {
+            return c == '~' || c == '/' || c == ':' || c == '@' ||
+                c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' ||
+                c == '*' || c == '+' || c == ',' || c == ';' || c == '='
+        }
+        Form => { return c == '*' }
+    }
+}
+
+fn is_form(set: PercentSet) -> bool {
+    match set {
+        Form => { return true }
+        _ => { return false }
+    }
+}
+
+/// Appends `src` percent-encoded to `out`: bytes that `set` keeps are copied, every other byte becomes `%XX` with upper-case hex digits.
+/// With `PercentSet::Form` a space becomes `+` instead of `%20`. The input
+/// is bytes, not text: each byte of a UTF-8 sequence is encoded on its own,
+/// which is what RFC 3986 asks for, and bytes that are not UTF-8 are
+/// encoded the same way. A `%` in the input is always encoded as `%25`, so
+/// encoding twice double-encodes.
+pub fn percent_encode(set: PercentSet, src: &[u8], out: &mut bytes) {
+    let form = is_form(set)
+    for c in src {
+        if percent_keeps(set, c) {
+            push(out, c)
+        } else if form && c == ' ' {
+            push(out, '+')
+        } else {
+            push(out, '%')
+            push(out, hex_digit((c >> 4) as i32, true))
+            push(out, hex_digit((c & 15) as i32, true))
+        }
+    }
+}
+
+fn percent_decode_into(form: bool, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let n = len(src)
+    var written = 0
+    var i = 0
+    while i < n {
+        let c = src[i]
+        if c == '%' {
+            if n - i < 3 {
+                return Result::Err(DecodeError::InvalidEscape(i))
+            }
+            let high = hex_value(src[i + 1])
+            let low = hex_value(src[i + 2])
+            if high < 0 || low < 0 {
+                return Result::Err(DecodeError::InvalidEscape(i))
+            }
+            push(out, (high * 16 + low) as u8)
+            i += 3
+        } else {
+            if form && c == '+' {
+                push(out, ' ')
+            } else {
+                push(out, c)
+            }
+            i += 1
+        }
+        written += 1
+    }
+    return Result::Ok(written)
+}
+
+/// Decodes percent-encoding, appending the bytes to `out`; returns how many were appended.
+/// `%XX` with hex digits in either case becomes that byte; a `%` not
+/// followed by two hex digits is `InvalidEscape` with the offset of the
+/// `%`. Every other byte is copied unchanged, whether or not an encoder
+/// would have escaped it. With `PercentSet::Form` a `+` becomes a space;
+/// `Component` and `Path` decode identically and leave `+` alone. The
+/// result may be any bytes (`%00`, invalid UTF-8): check it before treating
+/// it as text. On `Err`, `out` is unchanged.
+pub fn percent_decode(set: PercentSet, src: &[u8], out: &mut bytes) -> Result<i32, DecodeError> {
+    let start = len(out)
+    match percent_decode_into(is_form(set), src, out) {
+        Ok(written) => { return Result::Ok(written) }
+        Err(e) => {
+            truncate(out, start)
+            return Result::Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-width integers
+// ---------------------------------------------------------------------------
+
+// The byte of `value` that starts at bit `shift`.
+fn byte_at(value: i64, shift: i64) -> u8 {
+    return ((value >> shift) & 255) as u8
+}
+
+// Whether `width` bytes can be read from `src` at offset `at`.
+fn readable(src: &[u8], at: i32, width: i32) -> bool {
+    return at >= 0 && at <= len(src) - width
+}
+
+/// Appends the low 16 bits of `value` to `out`, most significant byte first. Higher bits are ignored, so 0..65535 and -32768..32767 both work.
+pub fn append_u16_be(out: &mut bytes, value: i32) {
+    push(out, ((value >> 8) & 255) as u8)
+    push(out, (value & 255) as u8)
+}
+
+/// Appends the low 16 bits of `value` to `out`, least significant byte first. Higher bits are ignored.
+pub fn append_u16_le(out: &mut bytes, value: i32) {
+    push(out, (value & 255) as u8)
+    push(out, ((value >> 8) & 255) as u8)
+}
+
+/// Appends the low 32 bits of `value` to `out`, most significant byte first. Higher bits are ignored, so 0..4294967295 and any `i32` widened with `as i64` both work.
+pub fn append_u32_be(out: &mut bytes, value: i64) {
+    push(out, byte_at(value, 24))
+    push(out, byte_at(value, 16))
+    push(out, byte_at(value, 8))
+    push(out, byte_at(value, 0))
+}
+
+/// Appends the low 32 bits of `value` to `out`, least significant byte first. Higher bits are ignored.
+pub fn append_u32_le(out: &mut bytes, value: i64) {
+    push(out, byte_at(value, 0))
+    push(out, byte_at(value, 8))
+    push(out, byte_at(value, 16))
+    push(out, byte_at(value, 24))
+}
+
+/// Appends the 64 bits of `value` to `out`, most significant byte first. An unsigned 64-bit value is passed as the `i64` with the same bits.
+pub fn append_u64_be(out: &mut bytes, value: i64) {
+    append_u32_be(out, value >> 32)
+    append_u32_be(out, value)
+}
+
+/// Appends the 64 bits of `value` to `out`, least significant byte first. An unsigned 64-bit value is passed as the `i64` with the same bits.
+pub fn append_u64_le(out: &mut bytes, value: i64) {
+    append_u32_le(out, value)
+    append_u32_le(out, value >> 32)
+}
+
+/// Reads an unsigned big-endian 16-bit integer at offset `at` of `src`: 0..65535. `None` when `at` is negative or fewer than 2 bytes remain.
+pub fn read_u16_be(src: &[u8], at: i32) -> Option<i32> {
+    if !readable(src, at, 2) {
+        return Option::None
+    }
+    return Option::Some(((src[at] as i32) << 8) | (src[at + 1] as i32))
+}
+
+/// Reads an unsigned little-endian 16-bit integer at offset `at` of `src`: 0..65535. `None` when `at` is negative or fewer than 2 bytes remain.
+pub fn read_u16_le(src: &[u8], at: i32) -> Option<i32> {
+    if !readable(src, at, 2) {
+        return Option::None
+    }
+    return Option::Some(((src[at + 1] as i32) << 8) | (src[at] as i32))
+}
+
+/// Reads a signed (two's complement) big-endian 16-bit integer at offset `at`: -32768..32767. `None` as for `read_u16_be`.
+pub fn read_i16_be(src: &[u8], at: i32) -> Option<i32> {
+    let value = read_u16_be(src, at)?
+    return Option::Some(sign_16(value))
+}
+
+/// Reads a signed (two's complement) little-endian 16-bit integer at offset `at`: -32768..32767. `None` as for `read_u16_le`.
+pub fn read_i16_le(src: &[u8], at: i32) -> Option<i32> {
+    let value = read_u16_le(src, at)?
+    return Option::Some(sign_16(value))
+}
+
+/// Reads an unsigned big-endian 32-bit integer at offset `at` of `src`, as an `i64` in 0..4294967295. `None` when `at` is negative or fewer than 4 bytes remain.
+pub fn read_u32_be(src: &[u8], at: i32) -> Option<i64> {
+    if !readable(src, at, 4) {
+        return Option::None
+    }
+    return Option::Some(((src[at] as i64) << 24) | ((src[at + 1] as i64) << 16) | ((src[at + 2] as i64) << 8) | (src[at + 3] as i64))
+}
+
+/// Reads an unsigned little-endian 32-bit integer at offset `at` of `src`, as an `i64` in 0..4294967295. `None` when `at` is negative or fewer than 4 bytes remain.
+pub fn read_u32_le(src: &[u8], at: i32) -> Option<i64> {
+    if !readable(src, at, 4) {
+        return Option::None
+    }
+    return Option::Some(((src[at + 3] as i64) << 24) | ((src[at + 2] as i64) << 16) | ((src[at + 1] as i64) << 8) | (src[at] as i64))
+}
+
+/// Reads a signed (two's complement) big-endian 32-bit integer at offset `at`, as an `i32`. `None` as for `read_u32_be`.
+pub fn read_i32_be(src: &[u8], at: i32) -> Option<i32> {
+    let value = read_u32_be(src, at)?
+    return Option::Some(sign_32(value))
+}
+
+/// Reads a signed (two's complement) little-endian 32-bit integer at offset `at`, as an `i32`. `None` as for `read_u32_le`.
+pub fn read_i32_le(src: &[u8], at: i32) -> Option<i32> {
+    let value = read_u32_le(src, at)?
+    return Option::Some(sign_32(value))
+}
+
+/// Reads a big-endian 64-bit integer at offset `at` of `src`, as the `i64` with those bits (a signed value as itself; an unsigned one from 2^63 up as a negative number). `None` when `at` is negative or fewer than 8 bytes remain.
+pub fn read_u64_be(src: &[u8], at: i32) -> Option<i64> {
+    if !readable(src, at, 8) {
+        return Option::None
+    }
+    let high = read_u32_be(src, at)?
+    let low = read_u32_be(src, at + 4)?
+    return Option::Some((high << 32) | low)
+}
+
+/// Reads a little-endian 64-bit integer at offset `at` of `src`, as the `i64` with those bits. `None` when `at` is negative or fewer than 8 bytes remain.
+pub fn read_u64_le(src: &[u8], at: i32) -> Option<i64> {
+    if !readable(src, at, 8) {
+        return Option::None
+    }
+    let low = read_u32_le(src, at)?
+    let high = read_u32_le(src, at + 4)?
+    return Option::Some((high << 32) | low)
+}
+
+// 0..65535 to -32768..32767.
+fn sign_16(value: i32) -> i32 {
+    if value >= 32768 {
+        return value - 65536
+    }
+    return value
+}
+
+// 0..4294967295 to an `i32` with the same low 32 bits.
+fn sign_32(value: i64) -> i32 {
+    if value >= 2147483648 {
+        return (value - 4294967296) as i32
+    }
+    return value as i32
+}
+
+// ---------------------------------------------------------------------------
+// LEB128 varints
+// ---------------------------------------------------------------------------
+
+/// Appends `value` as an unsigned LEB128 varint: 7 bits per byte, least significant group first, the high bit set on every byte but the last.
+/// `value` is taken as an unsigned 64-bit number (the `i64` with the same
+/// bits), so 0..127 take 1 byte and a negative `i64` takes 10. The encoding
+/// is always the shortest one.
+pub fn append_uvarint(out: &mut bytes, value: i64) {
+    var rest = value
+    while rest < 0 || rest > 127 {
+        push(out, ((rest & 127) | 128) as u8)
+        rest = (rest >> 7) & 144115188075855871
+    }
+    push(out, rest as u8)
+}
+
+/// Appends `value` as a zig-zag signed varint (as protobuf `sint64`): 0, -1, 1, -2, ... map to 0, 1, 2, 3, ... and that is written with `append_uvarint`.
+/// Small magnitudes of either sign are short: -64..63 take 1 byte. Every
+/// `i64` is accepted; the extremes take 10 bytes.
+pub fn append_svarint(out: &mut bytes, value: i64) {
+    append_uvarint(out, (value << 1) ^ (value >> 63))
+}
+
+/// Reads an unsigned LEB128 varint at offset `at` of `src`: its value (as the `i64` with the same 64 bits) and its length in bytes.
+/// Only the shortest encoding of a value is accepted. `Truncated` when
+/// `src` ends before a byte without the high bit (or `at` is outside
+/// `src`); `Overflow` when the value needs more than 64 bits (an 11th byte,
+/// or a 10th byte above 1); `Overlong` when the last byte is zero and is
+/// not the only byte. Bytes after the varint are not looked at. At most 10
+/// bytes are read.
+pub fn read_uvarint(src: &[u8], at: i32) -> Result<Varint, VarintError> {
+    let n = len(src)
+    if at < 0 || at >= n {
+        return Result::Err(VarintError::Truncated)
+    }
+    var value: i64 = 0
+    var count = 0
+    while count < n - at {
+        let b = src[at + count] as i64
+        if count == 9 && b > 1 {
+            return Result::Err(VarintError::Overflow)
+        }
+        value = value | ((b & 127) << ((count * 7) as i64))
+        count += 1
+        if b < 128 {
+            if b == 0 && count > 1 {
+                return Result::Err(VarintError::Overlong)
+            }
+            return Result::Ok(Varint { value: value, len: count })
+        }
+    }
+    return Result::Err(VarintError::Truncated)
+}
+
+/// Reads a zig-zag signed varint at offset `at` of `src`, as written by `append_svarint`. Errors are those of `read_uvarint`.
+pub fn read_svarint(src: &[u8], at: i32) -> Result<Varint, VarintError> {
+    let raw = read_uvarint(src, at)?
+    let magnitude = (raw.value >> 1) & 9223372036854775807
+    return Result::Ok(Varint { value: magnitude ^ (0 - (raw.value & 1)), len: raw.len })
+}

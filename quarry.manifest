@@ -1,0 +1,13 @@
+name:agate
+version:0.1.0
+description:Binary-to-text encodings and byte-order helpers: strict Base64, Base32 and hex, percent-encoding, big- and little-endian integers and LEB128 varints.
+license:MIT OR Apache-2.0
+category:serialization
+keyword:base64
+keyword:base32
+keyword:hex
+keyword:percent-encoding
+keyword:url
+keyword:varint
+keyword:leb128
+keyword:endian
